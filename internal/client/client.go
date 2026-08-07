@@ -1,0 +1,905 @@
+package client
+
+import (
+	"context"
+	"crypto/tls"
+	"errors"
+	"fmt"
+	"log/slog"
+	"net"
+	"strings"
+	"sync"
+	"time"
+
+	"vpn/internal/config"
+	"vpn/internal/protocol"
+	vtls "vpn/internal/tls"
+	"vpn/internal/transport"
+	"vpn/internal/tunnel"
+)
+
+// keepAliveInterval — период отправки keep-alive кадров.
+const keepAliveInterval = 10 * time.Second
+
+// keepAliveTimeout — таймаут, после которого соединение считается мёртвым.
+const keepAliveTimeout = 30 * time.Second
+
+// packetPool — пул буферов IP-пакетов, передаваемых из TUN в sendLoop.
+// Буфер возвращается в пул после отправки кадра (или отбрасывания),
+// что устраняет аллокацию копии на каждый исходящий пакет.
+// Пул хранит дескрипторы []byte (не указатели на стековые переменные),
+// чтобы переиспользуемые массивы были эксклюзивны у одного владельца.
+var packetPool = sync.Pool{
+	New: func() any {
+		return make([]byte, 0, 65535) // максимальный IP-пакет (wire limit)
+	},
+}
+
+// Options содержит параметры VPN-клиента.
+type Options struct {
+	// ServerAddr — адрес сервера вида "host:port".
+	ServerAddr string
+	// TUNDevice — имя TUN-интерфейса.
+	TUNDevice string
+	// MTU — максимальный размер кадра.
+	MTU int
+	// LocalAddr — локальный адрес с маской, например "10.0.0.2/24".
+	LocalAddr string
+	// RemoteAddr — адрес шлюза (адрес TUN-интерфейса сервера).
+	RemoteAddr string
+	// Routes — маршруты через туннель; если пусто,
+	// добавляется маршрут по умолчанию через RemoteAddr.
+	Routes []tunnel.Route
+	// DNS — DNS-серверы для клиента (применяются через post_up хук).
+	DNS []string
+	// ReconnectInterval — пауза между попытками переподключения.
+	ReconnectInterval time.Duration
+	// Transport — режим соединения: "tcp", "quic" или "auto"
+	// (QUIC-first с автоматическим переключением на TCP при ошибке
+	// установления соединения). Пустое значение означает "auto".
+	Transport string
+	// DialTimeout — таймаут установления соединения (QUIC-dial и TCP-dial).
+	// Для режима auto ограничивает ожидание QUIC перед fallback на TCP.
+	DialTimeout time.Duration
+	// PostUp — команда, выполняемая после настройки TUN-интерфейса.
+	PostUp string
+	// BlockIPv6 — защита от утечки IPv6 (маршрут ::/0 через туннель).
+	// По умолчанию включается при полном туннеле (default-маршрут);
+	// явный network.block_ipv6 в конфиге переопределяет поведение.
+	BlockIPv6 bool
+	// TUNFactory — опциональная фабрика TUN-устройства. Если задана,
+	// используется вместо создания реального TUN-интерфейса
+	// (полезно для тестов и эмуляции).
+	TUNFactory func() (tunnel.Tunnel, error)
+	// CertStore — опциональное хранилище сертификатов с поддержкой
+	// hot-reload. Если задано, клиент:
+	//   - пересобирает TLS-конфиг при каждом dial (применяет обновления);
+	//   - принимает обновления сертификатов по управляющим кадрам
+	//     (cert_push с сервера) и атомарно применяет их.
+	// Без него клиент работает со статическим tlsConfig.
+	CertStore *vtls.CertStore
+}
+
+// Client устанавливает VPN-соединение и передаёт IP-пакеты
+// между TUN-интерфейсом и сервером.
+type Client struct {
+	tlsConfig *tls.Config
+	opts      Options
+	log       *slog.Logger
+
+	tunnel tunnel.Tunnel
+	mu     sync.Mutex
+	conn   *protocol.ProtocolConn
+
+	// packets — канал пакетов из TUN. Заполняется одной долгоживущей
+	// горутиной на весь Run (см. tunnelReader) и дрейнится sendLoop
+	// текущего соединения. Отдельный канал (а не прямая передача
+	// TUN→соединение) нужен, чтобы горутина чтения TUN не «прилипала»
+	// к закрытому соединению: иначе после переподключения она перехватывала
+	// первый пакет из TUN и выбрасывала его (pc.Done() уже закрыт).
+	packets       chan []byte
+	tunnelReadErr chan error
+
+	// Управление из tray (через IPC): пауза разрывает текущее соединение
+	// и останавливает переподключение до команды возобновления.
+	paused   bool
+	resumeCh chan struct{} // закрывается при возобновлении; не nil только во время паузы
+
+	// Снимок состояния для status-запроса tray.
+	connectedAt   time.Time
+	lastTransport string
+	lastErr       error
+
+	// assignedIP — адрес, назначенный сервером (MsgAssignIP). Пока пуст,
+	// эффективным адресом считается local_addr из конфига; после получения
+	// — выданный сервером. ifaceAddr — адрес, фактически установленный на
+	// TUN-интерфейсе (изначально конфиг-адрес; после применения выданного
+	// — выданный). setIfaceAddr переустанавливает адрес интерфейса;
+	// зависимость инжектируется для тестируемости.
+	assignedIP   string
+	ifaceAddr    string
+	setIfaceAddr func(name, addr string) error
+
+	// serverHost — IPv4-адрес VPN-сервера (endpoint), вычисленный в setupTUN
+	// и используемый при восстановлении маршрутов интерфейса.
+	serverHost string
+
+	// reapplyRoutes восстанавливает маршруты интерфейса после смены адреса
+	// (applyAssignedIP): на Windows netsh set address пересоздаёт
+	// конфигурацию IPv4 интерфейса и сносит его статические маршруты
+	// (включая default-маршрут через туннель), поэтому их нужно применить
+	// заново. На Linux — no-op. Зависимость инжектируется для тестируемости.
+	reapplyRoutes func(name string, cfg *tunnel.InterfaceConfig) error
+
+	// removeRoutes снимает маршруты интерфейса при паузе (tray
+	// «disconnect»): default через туннель, блокировку IPv6 и host-маршрут
+	// к серверу. Иначе после разрыва соединения трафик продолжал бы уходить
+	// в закрытый туннель и сеть была бы заблокирована. Зависимость
+	// инжектируется для тестируемости.
+	removeRoutes func(name string, cfg *tunnel.InterfaceConfig) error
+
+	// routesDown — маршруты интерфейса сняты из-за паузы и должны быть
+	// восстановлены перед следующим установлением соединения.
+	routesDown bool
+}
+
+// StatusSnapshot — состояние клиента для управляющего процесса (tray).
+type StatusSnapshot struct {
+	// Connected — установлено ли VPN-соединение.
+	Connected bool
+	// Paused — клиент приостановлен (соединение разорвано по команде tray).
+	Paused bool
+	// Transport — транспорт последнего соединения ("tcp"/"quic").
+	Transport string
+	// Server — адрес сервера.
+	Server string
+	// Since — время установления текущего соединения.
+	Since time.Time
+	// LastError — текст последней ошибки соединения (пусто, если нет).
+	LastError string
+}
+
+// New создаёт VPN-клиент. Все зависимости передаются явно.
+func New(tlsConfig *tls.Config, opts Options, log *slog.Logger) (*Client, error) {
+	if tlsConfig == nil {
+		return nil, errors.New("client: TLS config is nil")
+	}
+	if opts.ServerAddr == "" {
+		return nil, errors.New("client: server address is required")
+	}
+	if opts.LocalAddr == "" {
+		return nil, errors.New("client: local address is required")
+	}
+	if opts.RemoteAddr == "" {
+		return nil, errors.New("client: remote address is required")
+	}
+	if !validTransport(opts.Transport) {
+		return nil, fmt.Errorf("client: unknown transport %q (want tcp, quic or auto)", opts.Transport)
+	}
+	if log == nil {
+		log = slog.Default()
+	}
+
+	return &Client{
+		tlsConfig:     tlsConfig,
+		opts:          opts,
+		log:           log,
+		setIfaceAddr:  tunnel.SetInterfaceAddress,
+		reapplyRoutes: tunnel.ReapplyRoutes,
+		removeRoutes:  tunnel.RemoveRoutes,
+	}, nil
+}
+
+// OptionsFromConfig строит параметры клиента из конфигурации.
+func OptionsFromConfig(cfg *config.Config) (Options, error) {
+	var opts Options
+
+	if cfg.Client == nil {
+		return opts, errors.New("config must define a client section")
+	}
+
+	opts.ServerAddr = cfg.Client.ServerAddr
+	if opts.ServerAddr == "" {
+		return opts, errors.New("server_addr is required")
+	}
+
+	opts.TUNDevice = cfg.Client.TUNDevice
+	if opts.TUNDevice == "" {
+		opts.TUNDevice = "tun0"
+	}
+
+	opts.MTU = cfg.Client.MTU
+	if opts.MTU <= 0 {
+		opts.MTU = 1400
+	}
+
+	if cfg.Client.LocalAddr == "" {
+		return opts, errors.New("local_addr is required")
+	}
+	if cfg.Network == nil || cfg.Network.Subnet == "" {
+		return opts, errors.New("network.subnet is required")
+	}
+
+	subnet, err := parseSubnet(cfg.Network.Subnet)
+	if err != nil {
+		return opts, err
+	}
+	ones, _ := subnet.Mask.Size()
+	opts.LocalAddr = fmt.Sprintf("%s/%d", cfg.Client.LocalAddr, ones)
+
+	opts.RemoteAddr = cfg.Client.RemoteAddr
+	if opts.RemoteAddr == "" {
+		opts.RemoteAddr = cfg.Network.Gateway
+	}
+	if opts.RemoteAddr == "" {
+		return opts, errors.New("remote_addr (or network.gateway) is required")
+	}
+
+	// По умолчанию — полный туннель: весь трафик через шлюз.
+	// Различие nil и пустого списка: отсутствие ключа `routes` в конфигурации
+	// даёт полный туннель; явный `routes: []` означает "никаких маршрутов"
+	// (полезно, когда маршрутизацией занимается внешний инструмент).
+	if cfg.Network.Routes == nil {
+		opts.Routes = []tunnel.Route{
+			{Destination: "0.0.0.0/0", Gateway: opts.RemoteAddr, Interface: opts.TUNDevice},
+		}
+	} else {
+		opts.Routes = make([]tunnel.Route, 0, len(cfg.Network.Routes))
+		for _, r := range cfg.Network.Routes {
+			opts.Routes = append(opts.Routes, tunnel.Route{
+				Destination: r.Destination,
+				Gateway:     r.Gateway,
+				Interface:   opts.TUNDevice,
+			})
+		}
+	}
+
+	opts.DNS = cfg.Network.DNSServers
+	opts.PostUp = cfg.Network.PostUp
+
+	// Защита от утечки IPv6: по умолчанию активна при полном туннеле
+	// (туннель IPv4-only — v6-трафик иначе уходил бы мимо VPN); явный
+	// block_ipv6 переопределяет поведение при любых маршрутах.
+	opts.BlockIPv6 = hasDefaultRoute(opts.Routes)
+	if cfg.Network.BlockIPv6 != nil {
+		opts.BlockIPv6 = *cfg.Network.BlockIPv6
+	}
+
+	opts.ReconnectInterval = 5 * time.Second
+
+	opts.Transport = cfg.Client.Transport
+	if opts.Transport == "" {
+		opts.Transport = "auto"
+	}
+	opts.DialTimeout = 10 * time.Second
+
+	return opts, nil
+}
+
+// validTransport проверяет допустимый режим транспорта клиента.
+func validTransport(t string) bool {
+	switch t {
+	case "tcp", "quic", "auto":
+		return true
+	}
+	return false
+}
+
+// Run запускает клиент и блокируется до остановки контекста.
+// При потере соединения автоматически переподключается.
+func (c *Client) Run(ctx context.Context) error {
+	tun, err := c.setupTUN()
+	if err != nil {
+		return err
+	}
+	c.tunnel = tun
+	defer c.tunnel.Close()
+
+	// Интерфейс настроен на конфиг-адрес; при получении MsgAssignIP
+	// адрес будет переустановлен на выданный сервером.
+	c.mu.Lock()
+	c.ifaceAddr = c.opts.LocalAddr
+	c.mu.Unlock()
+
+	// Долгоживущий читатель TUN: пакеты кладутся в канал, из которого
+	// sendLoop текущего соединения берёт их. Живёт весь Run и завершается
+	// только при закрытии TUN (не зависит от соединений).
+	c.packets = make(chan []byte, 64)
+	c.tunnelReadErr = make(chan error, 1)
+	go c.tunnelReader()
+
+	if c.opts.PostUp != "" {
+		if err := c.runHook(c.opts.PostUp); err != nil {
+			c.log.Warn("post_up hook failed", "error", err)
+		}
+		c.log.Info("post_up hook executed")
+	}
+	if len(c.opts.DNS) > 0 {
+		c.log.Info("DNS servers (apply via post_up hook)", "servers", c.opts.DNS)
+	}
+
+	// Закрываем текущее соединение при отмене контекста,
+	// чтобы блокирующие циклы чтения завершились.
+	stop := make(chan struct{})
+	defer close(stop)
+	go func() {
+		select {
+		case <-ctx.Done():
+			c.mu.Lock()
+			if c.conn != nil {
+				_ = c.conn.Close()
+			}
+			c.mu.Unlock()
+		case <-stop:
+		}
+	}()
+
+	retry := c.opts.ReconnectInterval
+	if retry <= 0 {
+		retry = 5 * time.Second
+	}
+
+	for {
+		// При паузе (команда tray «disconnect») не подключаемся и не
+		// переподключаемся: ждём возобновления. Проверка в начале каждой
+		// итерации закрывает «окно» между соединениями — иначе пауза,
+		// запрошенная во время retry-таймера, не остановила бы уже
+		// запланированное переподключение (фантомное подключение при паузе).
+		if c.waitPaused(ctx) {
+			return nil
+		}
+
+		// Маршруты могли быть сняты при паузе — восстанавливаем их перед
+		// установлением соединения, иначе трафик в туннель не пойдёт.
+		c.restoreRoutesIfNeeded()
+
+		err := c.runOnce(ctx)
+		if err == nil {
+			return nil
+		}
+		c.log.Warn("connection lost", "error", err)
+
+		c.mu.Lock()
+		c.lastErr = err
+		paused, resume := c.paused, c.resumeCh
+		c.mu.Unlock()
+
+		// При паузе (команда tray «disconnect») не переподключаемся:
+		// ждём возобновления, а не retry-таймер.
+		if paused {
+			if resume == nil {
+				return nil
+			}
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-resume:
+				continue
+			}
+		}
+
+		select {
+		case <-ctx.Done():
+			return nil
+		case <-time.After(retry):
+		}
+	}
+}
+
+// waitPaused ожидает окончания паузы (tray «connect»), если клиент
+// приостановлен. Возвращает true, если контекст отменён (или клиент
+// остановлен командой tray «disconnect» навсегда — resumeCh равен nil).
+func (c *Client) waitPaused(ctx context.Context) bool {
+	c.mu.Lock()
+	paused, resume := c.paused, c.resumeCh
+	c.mu.Unlock()
+
+	if !paused {
+		return false
+	}
+	if resume == nil {
+		return true
+	}
+	select {
+	case <-ctx.Done():
+		return true
+	case <-resume:
+		return false
+	}
+}
+
+// restoreRoutesIfNeeded восстанавливает маршруты туннеля после паузы,
+// если они были сняты (SetPaused(true)). Вызывается перед каждым
+// установлением соединения; идемпотентна на уровне флага.
+func (c *Client) restoreRoutesIfNeeded() {
+	c.mu.Lock()
+	if !c.routesDown {
+		c.mu.Unlock()
+		return
+	}
+	tun := c.tunnel
+	cfg := c.interfaceConfig(c.ifaceAddr)
+	c.mu.Unlock()
+
+	if tun == nil {
+		return
+	}
+	if err := c.reapplyRoutes(tun.Name(), cfg); err != nil {
+		c.log.Warn("restore routes after pause failed", "error", err)
+		// Не сбрасываем routesDown: следующая итерация попробует снова.
+		return
+	}
+	c.mu.Lock()
+	c.routesDown = false
+	c.mu.Unlock()
+}
+
+// Status возвращает снимок текущего состояния клиента для tray.
+func (c *Client) Status() StatusSnapshot {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+
+	s := StatusSnapshot{
+		Connected: c.conn != nil,
+		Paused:    c.paused,
+		Transport: c.lastTransport,
+		Server:    c.opts.ServerAddr,
+		Since:     c.connectedAt,
+	}
+	if c.lastErr != nil {
+		s.LastError = c.lastErr.Error()
+	}
+	return s
+}
+
+// SetPaused приостанавливает (paused=true) или возобновляет (false)
+// VPN-соединение по команде tray. При паузе текущее соединение
+// разрывается, маршруты туннеля снимаются (трафик идёт напрямую, а не в
+// закрытый туннель), и клиент перестаёт переподключаться; при
+// возобновлении маршруты восстанавливаются (restoreRoutesIfNeeded) и
+// соединение немедленно устанавливается заново.
+func (c *Client) SetPaused(paused bool) {
+	c.mu.Lock()
+	if c.paused == paused {
+		c.mu.Unlock()
+		return
+	}
+	c.paused = paused
+
+	if paused {
+		// Разрываем текущее соединение: runOnce завершится с ошибкой,
+		// а цикл Run увидит paused и остановится ждать resumeCh.
+		if c.conn != nil {
+			_ = c.conn.Close()
+		}
+		c.resumeCh = make(chan struct{})
+		// Маршруты снимаются вне мьютекса (netsh/ip могут занимать
+		// десятки миллисекунд — Status-запросы tray не должны ждать);
+		// флаг выставляем под мьютексом для видимости в Run.
+		c.routesDown = c.tunnel != nil
+		tun := c.tunnel
+		cfg := c.interfaceConfig(c.ifaceAddr)
+		c.mu.Unlock()
+
+		if tun != nil {
+			if err := c.removeRoutes(tun.Name(), cfg); err != nil {
+				c.log.Warn("remove routes on pause failed", "error", err)
+			}
+		}
+		return
+	}
+
+	// Возобновление.
+	if c.resumeCh != nil {
+		close(c.resumeCh)
+		c.resumeCh = nil
+	}
+	c.mu.Unlock()
+}
+
+// Close закрывает текущее VPN-соединение.
+func (c *Client) Close() error {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.conn != nil {
+		return c.conn.Close()
+	}
+	return nil
+}
+
+// runOnce устанавливает соединение и передаёт пакеты до разрыва.
+// Возвращает nil при нормальном завершении, иначе — ошибку соединения.
+func (c *Client) runOnce(ctx context.Context) error {
+	select {
+	case <-ctx.Done():
+		return nil
+	default:
+	}
+
+	rawConn, transportName, err := c.dial(ctx)
+	if err != nil {
+		return err
+	}
+
+	pc := protocol.NewProtocolConn(rawConn, protocol.ProtocolOptions{
+		EnableCompression: true,
+		KeepAliveInterval: keepAliveInterval,
+		KeepAliveTimeout:  keepAliveTimeout,
+		OnControl:         c.onControl,
+	})
+
+	// Регистрируем закрытие сразу: при ошибке hello-кадра иначе утекает fd.
+	defer func() {
+		c.mu.Lock()
+		c.conn = nil
+		c.mu.Unlock()
+		_ = pc.Close()
+	}()
+
+	// Hello-кадр: для QUIC открывает поток на стороне сервера
+	// (AcceptStream завершается только после первого STREAM-фрейма).
+	if err := pc.SendKeepAlive(); err != nil {
+		return fmt.Errorf("send hello: %w", err)
+	}
+
+	c.mu.Lock()
+	c.conn = pc
+	c.connectedAt = time.Now()
+	c.lastTransport = transportName
+	c.lastErr = nil
+	c.mu.Unlock()
+
+	c.log.Info("connected", "server", c.opts.ServerAddr, "transport", transportName)
+
+	stopKeepAlive, err := pc.StartKeepAliveLoop()
+	if err == nil {
+		defer stopKeepAlive()
+	}
+
+	// sendLoop завершится после закрытия pc.
+	sendDone := make(chan struct{})
+	go func() {
+		defer close(sendDone)
+		if err := c.sendLoop(pc); err != nil {
+			c.log.Warn("send loop stopped", "error", err)
+		}
+	}()
+
+	// Блокирующий цикл: сервер → TUN.
+	recvErr := c.receiveLoop(pc)
+
+	// Разрываем соединение, чтобы sendLoop тоже завершился.
+	_ = pc.Close()
+	<-sendDone
+
+	return recvErr
+}
+
+// dial устанавливает транспортное соединение согласно opts.Transport:
+//   - "tcp"  — TLS-over-TCP;
+//   - "quic" — QUIC поверх UDP;
+//   - "auto" — QUIC-first; при ошибке установления соединения
+//     автоматически переключается на TCP.
+//
+// Возвращает соединение и имя использованного транспорта.
+func (c *Client) dial(ctx context.Context) (net.Conn, string, error) {
+	timeout := c.opts.DialTimeout
+	if timeout <= 0 {
+		timeout = 10 * time.Second
+	}
+
+	// При наличии хранилища пересобираем конфиг на каждый dial:
+	// после обновления сертификатов (ApplyBundle) новое соединение
+	// сразу использует свежие сертификаты и CA.
+	tlsConfig := c.tlsConfig
+	if c.opts.CertStore != nil {
+		tlsConfig = vtls.ClientTLSConfig(c.opts.CertStore, serverHost(c.opts.ServerAddr))
+	}
+
+	switch c.opts.Transport {
+	case "quic":
+		conn, err := transport.DialQUIC(ctx, c.opts.ServerAddr, tlsConfig, timeout)
+		if err != nil {
+			return nil, "", fmt.Errorf("quic dial %s: %w", c.opts.ServerAddr, err)
+		}
+		return conn, "quic", nil
+
+	case "tcp":
+		conn, err := transport.DialTCP(c.opts.ServerAddr, tlsConfig, timeout)
+		if err != nil {
+			return nil, "", fmt.Errorf("tcp dial %s: %w", c.opts.ServerAddr, err)
+		}
+		return conn, "tcp", nil
+
+	default: // "auto": QUIC-first, fallback на TCP.
+		conn, err := transport.DialQUIC(ctx, c.opts.ServerAddr, tlsConfig, timeout)
+		if err == nil {
+			return conn, "quic", nil
+		}
+		c.log.Warn("QUIC dial failed, falling back to TCP", "error", err)
+		conn, err = transport.DialTCP(c.opts.ServerAddr, tlsConfig, timeout)
+		if err != nil {
+			return nil, "", fmt.Errorf("dial %s: %w", c.opts.ServerAddr, err)
+		}
+		return conn, "tcp", nil
+	}
+}
+
+// effectiveLocalIP возвращает адрес клиента внутри VPN-подсети: адрес,
+// назначенный сервером (MsgAssignIP), если он получен, иначе local_addr
+// из конфига. Используется анти-спуфинг проверками sendLoop/receiveLoop:
+// сервер проверяет source исходящих пакетов и адресует входящие именно
+// на назначенный адрес, поэтому сверка с конфиг-адресом ломала бы трафик
+// при выдаче другого адреса из пула.
+func (c *Client) effectiveLocalIP() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.assignedIP != "" {
+		return c.assignedIP
+	}
+	return localIP(c.opts.LocalAddr)
+}
+
+// tunnelReader читает IP-пакеты из TUN и кладёт их в c.packets.
+// Запускается один раз на Run и живёт всё время работы клиента:
+// не зависит от соединений, поэтому переподключение не приводит
+// к «зависанию» горутины чтения на закрытом соединении.
+func (c *Client) tunnelReader() {
+	buf := make([]byte, c.opts.MTU)
+	for {
+		n, err := c.tunnel.Read(buf)
+		if err != nil {
+			c.tunnelReadErr <- err
+			return
+		}
+		// Копия из переиспользуемого buf в буфер из пула (устраняет
+		// аллокацию на каждый пакет; буфер возвращается в пул в sendLoop).
+		pkt := packetPool.Get().([]byte)[:0]
+		pkt = append(pkt, buf[:n]...)
+		select {
+		case c.packets <- pkt:
+		case <-c.tunnelReadErr:
+			packetPool.Put(pkt)
+			return
+		}
+	}
+}
+
+// sendLoop берёт IP-пакеты из общего канала c.packets и отправляет
+// их на сервер через текущее соединение. Завершается при закрытии pc.
+func (c *Client) sendLoop(pc *protocol.ProtocolConn) error {
+	for {
+		select {
+		case pkt := <-c.packets:
+			if c.log.Enabled(context.Background(), slog.LevelDebug) {
+				c.log.Debug("tun->server", "len", len(pkt), "ver", pktVersion(pkt), "src", ipSrc(pkt), "dst", ipDst(pkt))
+			}
+			// Анти-спуфинг: исходящий пакет должен исходить от локального
+			// адреса клиента, иначе он отбрасывается.
+			expected := c.effectiveLocalIP()
+			if !srcMatches(pkt, expected) {
+				c.log.Warn("dropping packet with spoofed source",
+					"src", ipSrc(pkt), "expected", expected)
+				packetPool.Put(pkt)
+				continue
+			}
+			if err := pc.WriteIPPacket(pkt); err != nil {
+				packetPool.Put(pkt)
+				return err
+			}
+			packetPool.Put(pkt)
+		case err := <-c.tunnelReadErr:
+			return err
+		case <-pc.Done():
+			return nil
+		}
+	}
+}
+
+// receiveLoop читает IP-пакеты с сервера и записывает их в TUN.
+func (c *Client) receiveLoop(pc *protocol.ProtocolConn) error {
+	for {
+		packet, err := pc.ReadIPPacket()
+		if err != nil {
+			return err
+		}
+		if c.log.Enabled(context.Background(), slog.LevelDebug) {
+			c.log.Debug("server->tun", "len", len(packet), "ver", pktVersion(packet), "src", ipSrc(packet), "dst", ipDst(packet))
+		}
+		// Анти-спуфинг: входящий пакет должен быть адресован локальному
+		// адресу клиента, иначе он отбрасывается.
+		expected := c.effectiveLocalIP()
+		if !dstMatches(packet, expected) {
+			c.log.Warn("dropping packet addressed to another host",
+				"dst", ipDst(packet), "expected", expected)
+			continue
+		}
+		if _, err := c.tunnel.Write(packet); err != nil {
+			return fmt.Errorf("tun write: %w", err)
+		}
+	}
+}
+
+// pktVersion возвращает версию IP-пакета (4, 6 или 0 для нераспознанного).
+func pktVersion(pkt []byte) int {
+	if len(pkt) < 1 {
+		return 0
+	}
+	return int(pkt[0] >> 4)
+}
+
+// ipSrc извлекает адрес источника из IP-пакета.
+func ipSrc(pkt []byte) string {
+	switch pktVersion(pkt) {
+	case 4:
+		if len(pkt) < 20 {
+			return ""
+		}
+		return net.IP(pkt[12:16]).String()
+	case 6:
+		if len(pkt) < 40 {
+			return ""
+		}
+		return net.IP(pkt[8:24]).String()
+	}
+	return ""
+}
+
+// ipDst извлекает адрес назначения из IP-пакета.
+func ipDst(pkt []byte) string {
+	switch pktVersion(pkt) {
+	case 4:
+		if len(pkt) < 20 {
+			return ""
+		}
+		return net.IP(pkt[16:20]).String()
+	case 6:
+		if len(pkt) < 40 {
+			return ""
+		}
+		return net.IP(pkt[24:40]).String()
+	}
+	return ""
+}
+
+// srcMatches возвращает true, если адрес источника IP-пакета совпадает
+// с ожидаемым адресом. Пакеты с пустым или нераспознанным источником
+// не пропускаются — их происхождение неизвестно.
+func srcMatches(pkt []byte, expected string) bool {
+	src := ipSrc(pkt)
+	return src != "" && src == expected
+}
+
+// dstMatches возвращает true, если адрес назначения IP-пакета совпадает
+// с ожидаемым адресом. Пакеты с пустым или нераспознанным адресатом
+// не пропускаются.
+func dstMatches(pkt []byte, expected string) bool {
+	dst := ipDst(pkt)
+	return dst != "" && dst == expected
+}
+
+// localIP возвращает IP-адрес без сетевого префикса:
+// из "10.0.0.2/24" → "10.0.0.2", из "fd00::2" → "fd00::2".
+func localIP(addr string) string {
+	host, _, ok := strings.Cut(addr, "/")
+	if ok {
+		return host
+	}
+	return addr
+}
+
+// serverHost извлекает hostname/IP из адреса сервера "host:port".
+// Используется для hostname-проверки серверного сертификата (SAN).
+func serverHost(addr string) string {
+	host, _, err := net.SplitHostPort(addr)
+	if err == nil {
+		return host
+	}
+	return addr
+}
+
+// setupTUN создаёт TUN-интерфейс и настраивает адрес, MTU и маршруты.
+func (c *Client) setupTUN() (tunnel.Tunnel, error) {
+	if c.opts.TUNFactory != nil {
+		return c.opts.TUNFactory()
+	}
+
+	tun, err := tunnel.NewTUN(c.opts.TUNDevice, c.opts.MTU)
+	if err != nil {
+		return nil, fmt.Errorf("create TUN: %w", err)
+	}
+
+	// Адрес VPN-сервера исключается из туннеля хост-маршрутом через
+	// физический шлюз. Без этого default-маршрут через туннель «съедает»
+	// трафик к самому серверу и соединение падает (route loop).
+	serverHost, err := resolveServerHost(c.opts.ServerAddr)
+	if err != nil {
+		c.log.Warn("cannot exclude server addr from tunnel; connection may break",
+			"server", c.opts.ServerAddr, "error", err)
+	}
+	// Сохраняем для восстановления маршрутов после смены адреса
+	// (ReapplyRoutes при MsgAssignIP).
+	c.serverHost = serverHost
+
+	if err := tunnel.ConfigureInterface(tun.Name(), &tunnel.InterfaceConfig{
+		Address:    c.opts.LocalAddr,
+		MTU:        c.opts.MTU,
+		Routes:     c.opts.Routes,
+		ServerHost: serverHost,
+		BlockIPv6:  c.opts.BlockIPv6,
+	}); err != nil {
+		_ = tun.Close()
+		return nil, fmt.Errorf("configure TUN: %w", err)
+	}
+
+	c.log.Info("TUN interface configured",
+		"device", tun.Name(),
+		"address", c.opts.LocalAddr,
+		"mtu", c.opts.MTU,
+		"routes", len(c.opts.Routes))
+
+	return tun, nil
+}
+
+// runHook — платформозависимая реализация в hook_unix.go / hook_windows.go.
+
+// interfaceConfig собирает конфигурацию интерфейса для повторного применения
+// маршрутов после смены адреса (ReapplyRoutes при MsgAssignIP). Адрес —
+// выданный сервером; маршруты, блокировка IPv6 и host-маршрут к серверу —
+// из исходной конфигурации клиента.
+func (c *Client) interfaceConfig(addr string) *tunnel.InterfaceConfig {
+	return &tunnel.InterfaceConfig{
+		Address:    addr,
+		MTU:        c.opts.MTU,
+		Routes:     c.opts.Routes,
+		ServerHost: c.serverHost,
+		BlockIPv6:  c.opts.BlockIPv6,
+	}
+}
+
+// resolveServerHost возвращает IPv4-адрес VPN-сервера для исключения из
+// туннеля. Принимает "host:port" или голый адрес; hostname разрешается
+// через DNS. IPv6-адреса не возвращаются: туннель IPv4-only, трафик к
+// v6-серверу и так не попадает в туннель (исключение не требуется).
+func resolveServerHost(addr string) (string, error) {
+	host := addr
+	if h, _, err := net.SplitHostPort(addr); err == nil {
+		host = h
+	}
+	if ip := net.ParseIP(host); ip != nil {
+		if v4 := ip.To4(); v4 != nil {
+			return v4.String(), nil
+		}
+		return "", fmt.Errorf("server host %q is IPv6, tunnel is IPv4-only", host)
+	}
+	ips, err := net.LookupIP(host)
+	if err != nil {
+		return "", fmt.Errorf("resolve server host %q: %w", host, err)
+	}
+	for _, ip := range ips {
+		if v4 := ip.To4(); v4 != nil {
+			return v4.String(), nil
+		}
+	}
+	return "", fmt.Errorf("resolve server host %q: no IPv4 addresses", host)
+}
+
+// hasDefaultRoute возвращает true, если маршруты содержат маршрут
+// по умолчанию (полный туннель).
+func hasDefaultRoute(routes []tunnel.Route) bool {
+	for _, r := range routes {
+		if r.Destination == "0.0.0.0/0" {
+			return true
+		}
+	}
+	return false
+}
+
+// parseSubnet разбирает CIDR-подсеть.
+func parseSubnet(s string) (*net.IPNet, error) {
+	_, subnet, err := net.ParseCIDR(s)
+	if err != nil {
+		return nil, fmt.Errorf("parse subnet %q: %w", s, err)
+	}
+	return subnet, nil
+}

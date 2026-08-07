@@ -1,0 +1,198 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"testing"
+)
+
+// TestLoadRoutesShorthand проверяет краткую строковую форму маршрутов.
+func TestLoadRoutesShorthand(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "client.yaml")
+	cfgData := `
+client:
+  server_addr: "vpn.example.com:443"
+  cert_file: "certs/client.crt"
+  key_file: "certs/client.key"
+  ca_file: "certs/ca.crt"
+  local_addr: "10.0.0.2"
+
+network:
+  subnet: "10.0.0.0/24"
+  routes:
+    - "10.20.0.0/16"
+    - "192.168.10.0/24"
+`
+	if err := os.WriteFile(path, []byte(cfgData), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Network == nil || len(cfg.Network.Routes) != 2 {
+		t.Fatalf("routes = %+v, want 2 entries", cfg.Network.Routes)
+	}
+	want := []Route{
+		{Destination: "10.20.0.0/16"},
+		{Destination: "192.168.10.0/24"},
+	}
+	if !reflect.DeepEqual(cfg.Network.Routes, want) {
+		t.Fatalf("routes = %+v, want %+v", cfg.Network.Routes, want)
+	}
+}
+
+// TestLoadRoutesMapping проверяет полную объектную форму маршрутов.
+func TestLoadRoutesMapping(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "client.yaml")
+	cfgData := `
+client:
+  server_addr: "vpn.example.com:443"
+  cert_file: "certs/client.crt"
+  key_file: "certs/client.key"
+  ca_file: "certs/ca.crt"
+  local_addr: "10.0.0.2"
+
+network:
+  subnet: "10.0.0.0/24"
+  routes:
+    - destination: "10.20.0.0/16"
+      gateway: "10.0.0.1"
+`
+	if err := os.WriteFile(path, []byte(cfgData), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	want := []Route{
+		{Destination: "10.20.0.0/16", Gateway: "10.0.0.1"},
+	}
+	if !reflect.DeepEqual(cfg.Network.Routes, want) {
+		t.Fatalf("routes = %+v, want %+v", cfg.Network.Routes, want)
+	}
+}
+
+// TestLoadTransport проверяет парсинг transport для клиента и сервера.
+func TestLoadTransport(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "config.yaml")
+	cfgData := `
+client:
+  server_addr: "vpn.example.com:443"
+  cert_file: "certs/client.crt"
+  key_file: "certs/client.key"
+  ca_file: "certs/ca.crt"
+  local_addr: "10.0.0.2"
+  transport: "tcp"
+
+server:
+  listen: "0.0.0.0:443"
+  cert_file: "certs/server.crt"
+  key_file: "certs/server.key"
+  ca_file: "certs/ca.crt"
+  transport: "dual"
+
+network:
+  subnet: "10.0.0.0/24"
+`
+	if err := os.WriteFile(path, []byte(cfgData), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Client == nil || cfg.Client.Transport != "tcp" {
+		t.Fatalf("client transport = %+v, want %q", cfg.Client, "tcp")
+	}
+	if cfg.Server == nil || cfg.Server.Transport != "dual" {
+		t.Fatalf("server transport = %+v, want %q", cfg.Server, "dual")
+	}
+}
+
+// TestLoadBlockIPv6 проверяет парсинг network.block_ipv6 (true/false/пусто).
+func TestLoadBlockIPv6(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		key  string
+		want *bool
+	}{
+		{name: "explicit false", key: "  block_ipv6: false\n", want: boolPtr(false)},
+		{name: "explicit true", key: "  block_ipv6: true\n", want: boolPtr(true)},
+		{name: "absent", key: "", want: nil},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "client.yaml")
+			cfgData := `
+client:
+  server_addr: "vpn.example.com:443"
+  cert_file: "certs/client.crt"
+  key_file: "certs/client.key"
+  ca_file: "certs/ca.crt"
+  local_addr: "10.0.0.2"
+
+network:
+  subnet: "10.0.0.0/24"
+` + tt.key
+			if err := os.WriteFile(path, []byte(cfgData), 0o600); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+
+			cfg, err := Load(path)
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if tt.want == nil {
+				if cfg.Network.BlockIPv6 != nil {
+					t.Fatalf("BlockIPv6 = %v, want nil (absent)", *cfg.Network.BlockIPv6)
+				}
+				return
+			}
+			if cfg.Network.BlockIPv6 == nil || *cfg.Network.BlockIPv6 != *tt.want {
+				t.Fatalf("BlockIPv6 = %v, want %v", cfg.Network.BlockIPv6, *tt.want)
+			}
+		})
+	}
+}
+
+func boolPtr(b bool) *bool { return &b }
+
+// TestLoadRoutesInvalid проверяет понятную ошибку для неподдерживаемой формы.
+func TestLoadRoutesInvalid(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "client.yaml")
+	cfgData := `
+client:
+  server_addr: "vpn.example.com:443"
+  cert_file: "certs/client.crt"
+  key_file: "certs/client.key"
+  ca_file: "certs/ca.crt"
+  local_addr: "10.0.0.2"
+
+network:
+  subnet: "10.0.0.0/24"
+  routes:
+    - 42
+`
+	if err := os.WriteFile(path, []byte(cfgData), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	_, err := Load(path)
+	if err == nil {
+		t.Fatal("Load: expected error for integer route")
+	}
+	if !strings.Contains(err.Error(), "route must be a string") {
+		t.Fatalf("unexpected error: %v", err)
+	}
+}

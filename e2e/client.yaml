@@ -1,0 +1,39 @@
+# E2E-конфигурация клиента (внутри docker-контейнера vpn-client).
+# Подключается к серверу по имени контейнера в docker-сети.
+client:
+  server_addr: "vpn-server:8443"
+  cert_file: "/certs/alice.crt"
+  key_file: "/certs/alice.key"
+  ca_file: "/certs/ca.crt"
+  tun_device: "vpnclient0"
+  # local_addr — лишь «запрос»: сервер назначает адрес из пула (10.0.0.0/24)
+  # через MsgAssignIP и клиент применяет выданный (10.0.0.2). Намеренно
+  # отличается от выдаваемого — проверяет механизм применения адреса.
+  local_addr: "10.0.0.10"
+  remote_addr: "10.0.0.1"
+  mtu: 1400
+
+tls:
+  min_version: "1.3"
+  max_version: "1.3"
+
+tunnel:
+  device_name: "vpnclient0"
+  mode: "tun"
+  mtu: 1400
+
+network:
+  subnet: "10.0.0.0/24"
+  gateway: "10.0.0.1"
+  # Без default route: для E2E-проверки связности достаточно connected
+  # маршрута 10.0.0.0/24 через vpnclient0 (создаётся выданным адресом
+  # 10.0.0.2/24 после MsgAssignIP).
+  routes: []
+  dns_servers:
+    - "8.8.8.8"
+    - "8.8.4.4"
+
+logging:
+  level: "debug"
+  format: "text"
+  output: "stderr"

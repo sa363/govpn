@@ -1,0 +1,100 @@
+# SSL VPN на Go — вспомогательные цели сборки и проверки.
+
+GO      ?= go
+BIN_DIR ?= bin
+
+.PHONY: all build build-server build-client build-client-windows build-tray-windows \
+        wintun-dll \
+        test vet-windows vet fmt check \
+        hooks gitleaks \
+        certs ca server-cert client-cert revoke \
+        e2e clean
+
+all: build
+
+## Сборка бинарников в bin/
+build: build-server build-client
+
+build-server:
+	@mkdir -p $(BIN_DIR)
+	$(GO) build -o $(BIN_DIR)/vpn-server ./cmd/server
+
+build-client:
+	@mkdir -p $(BIN_DIR)
+	$(GO) build -o $(BIN_DIR)/vpn-client ./cmd/client
+
+## Кросс-сборка клиента для Windows (без CGO)
+build-client-windows:
+	@mkdir -p $(BIN_DIR)
+	GOOS=windows GOARCH=amd64 $(GO) build -o $(BIN_DIR)/vpn-client.exe ./cmd/client
+
+## Кросс-сборка tray для Windows (без CGO, GUI-подпросистема).
+## vpn-tray.exe ожидает vpn-client.exe рядом с собой (см. docs/tray.md).
+build-tray-windows:
+	@mkdir -p $(BIN_DIR)
+	GOOS=windows GOARCH=amd64 CGO_ENABLED=0 $(GO) build -trimpath \
+		-ldflags "-H=windowsgui" -o $(BIN_DIR)/vpn-tray.exe ./cmd/tray
+
+## Официальный wintun.dll (0.14.1) рядом с vpn-client.exe
+## Требует curl и unzip. Запускать после build-client-windows.
+wintun-dll:
+	@mkdir -p $(BIN_DIR)
+	@curl -fsSL https://www.wintun.net/builds/wintun-0.14.1.zip -o $(BIN_DIR)/wintun-0.14.1.zip
+	@cd $(BIN_DIR) && unzip -o -q wintun-0.14.1.zip && \
+		cp wintun-0.14.1/amd64/wintun.dll ./wintun.dll && \
+		rm -rf wintun-0.14.1 wintun-0.14.1.zip
+	@echo "OK: $(BIN_DIR)/wintun.dll (amd64)"
+
+## Тесты
+test:
+	$(GO) test ./... -count=1 -race
+
+## Компиляционный контроль Windows-ветки (код и тесты) без Windows-хоста.
+## Windows-файлы полностью пропускаются go test под Linux, поэтому регрессии
+## (поломка сигнатуры, опечатки в netsh/route-аргументах) ловятся только здесь.
+vet-windows:
+	GOOS=windows GOARCH=amd64 CGO_ENABLED=0 $(GO) build ./cmd/client ./cmd/tray ./internal/...
+	GOOS=windows GOARCH=amd64 CGO_ENABLED=0 $(GO) vet ./cmd/client ./cmd/tray ./internal/...
+	GOOS=windows GOARCH=amd64 CGO_ENABLED=0 $(GO) test -c ./internal/ipc/ -o /dev/null
+	GOOS=windows GOARCH=amd64 CGO_ENABLED=0 $(GO) test -c ./internal/tunnel/ -o /dev/null
+	GOOS=windows GOARCH=amd64 CGO_ENABLED=0 $(GO) test -c ./internal/client/ -o /dev/null
+
+## Статический анализ и форматирование
+vet:
+	$(GO) vet ./...
+
+fmt:
+	@out=$$(gofmt -l .); if [ -n "$$out" ]; then \
+		echo "Файлы требуют форматирования:"; echo "$$out"; exit 1; \
+	fi
+
+check: fmt vet test vet-windows
+
+## Секреты: pre-commit хук gitleaks и локальный скан
+hooks:
+	pre-commit install
+
+gitleaks:
+	gitleaks git --redact --verbose
+
+## Сертификаты (в certs/)
+certs: ca server-cert client-cert
+
+ca:
+	$(GO) run ./scripts/genca
+
+server-cert:
+	$(GO) run ./scripts/genserver -host $(if $(HOST),$(HOST),vpn.example.com)
+
+client-cert:
+	$(GO) run ./scripts/genclient $(if $(NAME),$(NAME),alice)
+
+revoke:
+	$(GO) run ./scripts/revoke $(SERIAL)
+
+## Сквозной тест в Docker
+e2e:
+	bash e2e/run-e2e-docker.sh
+
+clean:
+	rm -rf $(BIN_DIR)

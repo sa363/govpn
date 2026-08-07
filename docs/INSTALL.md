@@ -1,0 +1,729 @@
+# Полная инструкция по установке и эксплуатации VPN
+
+Сквозное руководство: от пустого хоста до рабочего VPN-туннеля с mTLS,
+NAT и systemd-сервисами. Предполагается Linux (Debian/Ubuntu и
+аналогичные); команды требуют `sudo` там, где это указано.
+
+Документы, дополняющие инструкцию:
+
+- `docs/architecture.md` — как устроен проект изнутри
+- `docs/api.md` — публичное API пакетов
+- `docs/troubleshooting.md` — решение проблем по симптомам
+
+---
+
+## 1. Что вы получите
+
+- Зашифрованный VPN-туннель **TLS 1.3** с взаимной аутентификацией (mTLS):
+  клиенты принимаются только с сертификатом, подписанным вашим CA.
+- Два транспорта: **TCP (TLS 1.3)** и **UDP (QUIC)**; сервер может слушать
+  оба порта сразу, клиент умеет автоматически переключаться с QUIC на TCP
+  при ошибке установления соединения.
+- Виртуальная подсеть (по умолчанию `10.0.0.0/24`): сервер — `10.0.0.1`,
+  клиентам автоматически выдаются уникальные адреса из пула.
+- Выход клиентов в интернет через сервер (NAT/MASQUERADE).
+- Изоляция: опциональный запрет доступа VPN-клиентов к внутренним сетям
+  (`firewall_deny`).
+- Клиент ↔ клиент: маршрутизация через сервер.
+
+## 2. Требования
+
+**Сервер и клиенты** — Linux:
+
+- ядро с поддержкой TUN: `/dev/net/tun` (см. шаг 3);
+- права root (создание TUN, `ip`, при необходимости `iptables`);
+- сервер: открытые TCP- и UDP-порты (по умолчанию `443`; в режиме `tcp`
+  достаточно TCP, в `quic` — UDP);
+
+**Для сборки из исходников** — Go 1.25+:
+
+```bash
+go version   # >= 1.25
+```
+
+**Опционально** — Docker (для сквозного теста `e2e/run-e2e-docker.sh`).
+
+## 3. Шаг 1. Подготовка хоста
+
+### 3.1. Проверить поддержку TUN
+
+```bash
+ls -l /dev/net/tun          # должно существовать
+# если нет:
+sudo mkdir -p /dev/net
+sudo mknod /dev/net/tun c 10 200
+sudo chmod 600 /dev/net/tun
+```
+
+Проверка, что модуль загружен и устройство открывается:
+
+```bash
+ip tuntap add dev vpntest mode tun; ip tuntap del dev vpntest mode tun
+```
+
+### 3.2. Разрешить форвардинг (только для сервера с NAT)
+
+```bash
+sudo sysctl -w net.ipv4.ip_forward=1
+# постоянное значение:
+echo 'net.ipv4.ip_forward = 1' | sudo tee /etc/sysctl.d/99-vpn.conf
+sudo sysctl -p /etc/sysctl.d/99-vpn.conf
+```
+
+> Сервер сам включает `ip_forward` при старте, если задан `network.nat: true`
+> или `network.firewall_deny`, — шаг необязателен, но полезен как запасной.
+
+## 4. Шаг 2. Сборка
+
+```bash
+git clone <репозиторий> vpn && cd vpn
+
+# Собрать бинарники в bin/:
+make build
+# или вручную:
+# go build -o bin/vpn-server ./cmd/server
+# go build -o bin/vpn-client ./cmd/client
+
+ls -l bin/          # vpn-server, vpn-client
+```
+
+Собрать для другого хоста/архитектуры (например, для сервера на ARM):
+
+```bash
+GOOS=linux GOARCH=arm64 make build
+```
+
+## 5. Шаг 3. Выпуск сертификатов (PKI)
+
+Корневой CA выдаётся на **1 год** (`genca -validity`, по умолчанию —
+`crypto.DefaultCAValidity`), листовые сертификаты — на **24 часа**
+(см. шаг 12.4 — ротация автоматизирована через cert_push).
+Действия выполняются один раз на доверенной машине; секретные ключи
+(`ca.key`, `*.key`) не покидают её без необходимости.
+
+### 5.1. Корневой CA
+
+```bash
+go run ./scripts/genca
+# создаёт certs/ca.crt и certs/ca.key
+```
+
+`ca.key` — главный секрет. Храните в защищённом месте и не распространяйте.
+
+### 5.2. Серверный сертификат
+
+```bash
+go run ./scripts/genserver -host vpn.example.com
+# SAN: DNS:vpn.example.com (или IP:1.2.3.4)
+# создаёт certs/server.crt и certs/server.key
+```
+
+`-host` должен совпадать с адресом, по которому клиенты подключаются
+(или используйте IP: `-host 1.2.3.4`).
+
+### 5.3. Клиентские сертификаты
+
+```bash
+go run ./scripts/genclient alice    # CN = alice
+go run ./scripts/genclient bob
+# создаёт certs/alice.{crt,key}, certs/bob.{crt,key}
+```
+
+### 5.4. Разместить доверенные клиентские сертификаты на сервере
+
+Сервер принимает клиентов, чьи сертификаты лежат в `client_cert_dir`:
+
+```bash
+mkdir -p certs/clients
+cp certs/alice.crt certs/clients/
+cp certs/bob.crt certs/clients/
+```
+
+> В каталог кладётся только `.crt` (публичная часть); ключи остаются у
+> клиентов. После каждого нового клиента копируйте его `.crt` сюда.
+
+### 5.5. Отзыв сертификата
+
+```bash
+go run ./scripts/revoke <serial-number>
+# обновляет certs/crl.json
+```
+
+Сервер загружает CRL из каталога рядом с `ca.crt` и отклоняет отозванные
+сертификаты при следующей аутентификации. Номер серийника можно узнать:
+
+```bash
+openssl x509 -in certs/alice.crt -noout -serial
+```
+
+## 6. Шаг 4. Конфигурация сервера
+
+Файл по умолчанию — `configs/server.yaml`, путь задаётся переменной
+окружения `VPN_CONFIG`. Полный пример для продакшена:
+
+```yaml
+server:
+  listen_addr: ":443"            # адрес прослушивания (TCP и UDP)
+  transport: "dual"              # tcp | quic | dual (по умолчанию dual)
+  cert_file: "/etc/vpn/certs/server.crt"
+  key_file: "/etc/vpn/certs/server.key"
+  ca_file: "/etc/vpn/certs/ca.crt"
+  client_cert_dir: "/etc/vpn/certs/clients"   # доверенные клиенты
+  max_clients: 100               # лимит одновременных подключений
+  default_subnet: "10.0.0.0/24"  # подсеть по умолчанию
+  mtu: 1400
+
+tls:
+  min_version: "1.3"
+  max_version: "1.3"
+  client_auth: "require_and_verify"  # mTLS
+
+tunnel:
+  device_name: "vpn0"
+  mode: "tun"
+  mtu: 1400
+
+network:
+  subnet: "10.0.0.0/24"
+  gateway: "10.0.0.1"
+  dns_servers:
+    - "8.8.8.8"
+    - "8.8.4.4"
+  nat: true                       # выход клиентов в интернет
+  # nat_interface: "eth0"         # пусто = интерфейс default-маршрута
+  # firewall_deny:                # запретить доступ к сетям
+  #   - "10.0.0.0/8"
+  #   - "192.168.0.0/16"
+
+logging:
+  level: "info"                   # debug|info|warn|error
+  format: "text"                  # text|json
+  output: "stderr"
+```
+
+### Ключевые параметры
+
+| Параметр | Описание | По умолчанию |
+|---|---|---|
+| `server.listen_addr` | адрес:порт прослушивания | `:443` |
+| `server.transport` | режим транспорта: `tcp`, `quic`, `dual` | `dual` |
+| `server.max_clients` | лимит одновременных клиентов (0 = без лимита) | `100` |
+| `server.client_cert_dir` | каталог доверенных клиентских сертификатов | — |
+| `tls.client_auth` | режим mTLS | `require_and_verify` |
+| `network.subnet` / `gateway` | VPN-подсеть и адрес шлюза | `10.0.0.0/24` / `10.0.0.1` |
+| `network.nat` | включить NAT/MASQUERADE | `false` |
+| `network.nat_interface` | интерфейс выхода; пусто = авто | авто |
+| `network.firewall_deny` | CIDR-сети, запрещённые для VPN-клиентов | — |
+| `tunnel.mtu` | MTU туннеля (576–65535) | `1400` |
+
+Режим `dual` слушает TCP **и** UDP на одном `listen_addr` (например,
+`:443` + `:443/udp`). Если транспорт не нужен, укажите `tcp` или `quic` —
+второй порт открываться не будет. Не забудьте открыть оба порта в файрволе
+хоста, если используете `dual`.
+
+## 7. Шаг 5. Конфигурация клиента
+
+Файл по умолчанию — `configs/client.yaml`. Пример для продакшена:
+
+```yaml
+client:
+  server_addr: "vpn.example.com:443"
+  transport: "auto"             # tcp | quic | auto (по умолчанию auto)
+  cert_file: "/etc/vpn/certs/alice.crt"
+  key_file: "/etc/vpn/certs/alice.key"
+  ca_file: "/etc/vpn/certs/ca.crt"
+  tun_device: "tun0"
+  local_addr: "10.0.0.2"      # адрес TUN клиента (обычно не критичен —
+                              # сервер всё равно выдаёт свой из пула)
+  remote_addr: "10.0.0.1"     # шлюз (адрес TUN сервера)
+  mtu: 1400
+
+tls:
+  min_version: "1.3"
+  max_version: "1.3"
+
+tunnel:
+  device_name: "tun0"
+  mode: "tun"
+  mtu: 1400
+
+network:
+  subnet: "10.0.0.0/24"
+  gateway: "10.0.0.1"
+  dns_servers:
+    - "8.8.8.8"
+    - "8.8.4.4"
+  # routes:
+  #   - destination: "10.20.0.0/16"   # статические маршруты через VPN
+
+logging:
+  level: "info"
+  format: "text"
+  output: "stderr"
+```
+
+Режим `auto` сначала пробует QUIC (UDP) и только при сбое установления
+соединения переключается на TCP — это удобно, когда сервер `dual`, а по пути
+UDP режется. Таймаут попытки QUIC ограничен `dial_timeout` (по умолчанию
+10 секунд). Если сервер принимает только TCP, укажите `transport: "tcp"` —
+подключение будет быстрее.
+
+## 8. Шаг 6. Запуск и проверка
+
+### 8.1. Запуск сервера
+
+```bash
+sudo VPN_CONFIG=/etc/vpn/server.yaml /usr/local/bin/vpn-server
+# или из исходников:
+# sudo go run ./cmd/server
+```
+
+Ожидайте в логе:
+
+```
+NAT enabled for VPN subnet subnet=10.0.0.0/24
+listening on :443
+client connected id=alice ip=10.0.0.2 ...
+```
+
+### 8.2. Запуск клиента
+
+```bash
+sudo VPN_CONFIG=/etc/vpn/client.yaml /usr/local/bin/vpn-client
+```
+
+### 8.3. Проверка связности
+
+```bash
+# с клиента — пинг шлюза:
+ping -I tun0 10.0.0.1
+
+# с сервера — пинг клиента:
+ping -I vpn0 10.0.0.2
+
+# с клиента — выход в интернет (если включён NAT):
+ping -I tun0 8.8.8.8
+curl --interface tun0 https://example.com
+```
+
+### 8.4. Что проверить, если пакеты не ходят
+
+```bash
+ip addr show tun0        # адрес и состояние UP
+ip route                 # маршруты через tun0 (см. шаг 10)
+tcpdump -i tun0 -n       # трафик на туннеле
+# на сервере:
+iptables -t nat -L -n    # MASQUERADE для VPN-подсети
+```
+
+Полный разбор симптомов — в `docs/troubleshooting.md`.
+
+## 9. NAT и firewall
+
+### 9.1. NAT (выход клиентов в интернет)
+
+`network.nat: true` на сервере при старте:
+
+1. включает `net.ipv4.ip_forward`;
+2. добавляет `iptables -t nat -A POSTROUTING -s <subnet> -j MASQUERADE`
+   на интерфейсе `nat_interface` (или интерфейсе default-маршрута);
+3. добавляет `FORWARD ACCEPT` для VPN-подсети.
+
+Проверка после старта:
+
+```bash
+iptables -t nat -L POSTROUTING -n -v
+sysctl net.ipv4.ip_forward
+```
+
+> Если NAT не применился (нет прав/iptables), сервер продолжает работать,
+> но в логе будет `NAT enabled in config but could not be applied` —
+> клиенты не смогут выйти в интернет.
+
+### 9.2. Firewall для VPN-трафика
+
+`network.firewall_deny` ограничивает доступ VPN-клиентов к сетям:
+
+```yaml
+network:
+  subnet: "10.0.0.0/24"
+  nat: true
+  firewall_deny:
+    - "10.0.0.0/8"      # например, защита собственной внутренней сети
+    - "192.168.0.0/16"
+```
+
+Сервер ставит `FORWARD DROP` для запрещённых сетей в начало цепочки
+(до `FORWARD ACCEPT`), поэтому запрет срабатывает раньше разрешения.
+
+## 10. Маршруты и DNS
+
+### 10.1. Семантика `network.routes` на клиенте
+
+Маршруты задаются **краткой формой** (строка = сеть назначения) или
+**полной** (объект с `destination`/`gateway`):
+
+```yaml
+# краткая форма — прямой маршрут через tun0
+network:
+  routes:
+    - "10.20.0.0/16"
+    - "192.168.10.0/24"
+
+# полная форма — с шлюзом
+network:
+  routes:
+    - destination: "10.20.0.0/16"
+      gateway: "10.0.0.1"
+```
+
+| Конфигурация | Поведение |
+|---|---|
+| ключ `routes` отсутствует (`nil`) | **полный туннель**: маршрут по умолчанию через `remote_addr` (весь трафик в VPN); заменяет существующий default-маршрут |
+| `routes: []` | **без маршрутов**: VPN только для прямых подключений к VPN-подсети |
+| `routes: ["10.20.0.0/16"]` | статические маршруты только в указанные сети |
+
+> Маршруты, конфликтующие с уже существующими (в т.ч. default через eth0),
+> **заменяются** маршрутом через туннель — иначе трафик продолжал бы ходить
+> мимо VPN.
+
+> **Адрес VPN-сервера всегда исключается из туннеля**: перед добавлением
+> маршрутов клиент создаёт хост-маршрут `/32` к IPv4-адресу `server_addr`
+> через **физический** интерфейс (интерфейс default-маршрута). Иначе при
+> полном туннеле default-маршрут «съедает» трафик к самому серверу и
+> соединение рвётся (route loop). Хост-маршрут переживает замену
+> default-маршрута (длиннее префикс — приоритетнее). IPv6-адреса сервера
+> не исключаются: туннель IPv4-only, v6-трафик и так идёт мимо туннеля.
+> Если физический default-маршрут не найден или DNS не разрешился — в логе
+> появится warning `cannot exclude server addr from tunnel`, соединение
+> продолжится без исключения (риск разрыва при full-tunnel).
+
+#### Защита от утечки IPv6
+
+Туннель **IPv4-only**: адресация, пул клиентов и NAT — только IPv4. Если
+на хосте клиента есть IPv6 (глобальный адрес на физическом интерфейсе),
+без дополнительных мер v6-трафик **обходил бы VPN стороной** (утечка).
+Поэтому при полном туннеле клиент по умолчанию блокирует исходящий IPv6
+маршрутом `::/0` через туннельный интерфейс (приоритет/метрика 5): пакеты
+уходят в туннель и гасятся на сервере (v6-клиентов в v4-подсети нет).
+Маршрут исчезает вместе с интерфейсом при завершении.
+
+- `network.block_ipv6` (по умолчанию `true` при полном туннеле) —
+  выключить: `block_ipv6: false` (тогда v6 снова пойдёт мимо VPN);
+  явное значение применяется при любых маршрутах.
+- Следствие: при активном full-tunnel IPv6-сайты недоступны (соединения
+  зависают до таймаута — пакеты гасятся на сервере). Полная поддержка
+  IPv6 в туннеле — отдельная задача (вне рамок текущей версии).
+
+### 10.2. DNS
+
+`network.dns_servers` передаётся клиентам (применяется через хук настройки
+интерфейса). Убедитесь, что сервер, раздающий DNS, доступен через туннель,
+иначе DNS-запросы будут ходить мимо VPN.
+
+### 10.3. Хуки `post_up` / `post_down` (сервер и клиент)
+
+Выполняются после/до настройки TUN — удобно для дополнительных правил
+маршрутизации, DNS-настроек и т.п.:
+
+```yaml
+network:
+  post_up: "echo 'nameserver 10.0.0.1' > /etc/resolv.conf.vpn"
+  post_down: "ip route del default via 10.0.0.1 dev tun0"
+```
+
+## 11. Установка как systemd-сервисов
+
+### 11.1. Установка файлов
+
+```bash
+make build
+
+sudo install -m 0755 bin/vpn-server /usr/local/bin/vpn-server
+sudo install -m 0755 bin/vpn-client /usr/local/bin/vpn-client
+
+# Конфиги и сертификаты
+sudo mkdir -p /etc/vpn/certs/clients
+sudo install -m 0644 configs/server.yaml /etc/vpn/server.yaml
+sudo install -m 0644 configs/client.yaml /etc/vpn/client.yaml
+sudo cp certs/ca.crt certs/server.crt certs/server.key /etc/vpn/certs/
+sudo cp certs/alice.crt certs/alice.key /etc/vpn/certs/
+sudo cp certs/alice.crt /etc/vpn/certs/clients/
+
+# Юниты
+sudo install -m 0644 deploy/vpn-server.service /etc/systemd/system/vpn-server.service
+sudo install -m 0644 deploy/vpn-client.service /etc/systemd/system/vpn-client.service
+sudo systemctl daemon-reload
+```
+
+> Поправьте пути в `/etc/vpn/server.yaml` и `/etc/vpn/client.yaml` под свою
+> раскладку (в примерах выше — `/etc/vpn/...`).
+
+### 11.2. Запуск
+
+```bash
+sudo systemctl enable --now vpn-server
+sudo systemctl enable --now vpn-client
+
+sudo systemctl status vpn-server
+journalctl -u vpn-server -f
+```
+
+Юниты уже содержат `AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW`,
+`Restart=on-failure` и переменную `VPN_CONFIG=/etc/vpn/{server,client}.yaml`.
+
+### 11.3. Отключение/удаление
+
+```bash
+sudo systemctl disable --now vpn-server
+sudo rm /etc/systemd/system/vpn-server.service
+sudo systemctl daemon-reload
+```
+
+## 12. Эксплуатация
+
+### 12.1. Логи
+
+```bash
+journalctl -u vpn-server -f          # сервер
+journalctl -u vpn-client -f          # клиент
+journalctl -u vpn-server -n 100      # последние записи
+```
+
+Уровень — в `logging.level` (для диагностики используйте `debug`).
+
+### 12.2. Наблюдение за подключёнными клиентами
+
+Ключевые события в логе сервера:
+
+```
+client connected id=alice ip=10.0.0.2 remote=1.2.3.4:51234
+client disconnected ...
+client limit reached, rejecting cn=bob
+```
+
+Список активных соединений: `ss -tnp | grep :443`.
+
+### 12.3. Обновление версии
+
+```bash
+cd vpn && git pull && make build
+sudo systemctl stop vpn-server
+sudo install -m 0755 bin/vpn-server /usr/local/bin/vpn-server
+sudo systemctl start vpn-server
+```
+
+### 12.4. Ротация сертификатов (важно!)
+
+Сроки действия: **CA — 1 год** (`crypto.DefaultCAValidity`), листовые
+сертификаты — **24 часа** (`crypto.DefaultLeafValidity`). Листовые
+сертификаты меняются часто, поэтому ротация автоматизирована и **не
+требует перезапуска сервисов**: сервер рассылает новые сертификаты
+подключённым клиентам по управляющим кадрам внутри защищённого
+mTLS-соединения (`cert_push`), клиенты применяют их атомарно и
+переподключаются с новым сертификатом.
+
+Конфигурация сервера (`configs/server.yaml`, секция `server:`):
+
+```yaml
+server:
+  ca_key_file: "certs/ca.key"          # ключ CA — для выпуска листовых при ротации
+  cert_push: true                      # доставка новых сертификатов клиентам
+  cert_watch_interval: "1h"            # авто-ротация: проверка файлов каждые 1ч
+  leaf_validity: "24h"                 # срок листовых при ротации (по умолчанию 24ч)
+```
+
+Механизм:
+
+- Сервер через `cert_watch_interval` следит за mtime файлов `ca.crt` /
+  `server.crt`; при изменении (или по `SIGUSR1`, или через
+  `srv.PushCerts()`) перечитывает CA и выпускает каждому подключённому
+  клиенту новый листовой сертификат от текущего CA.
+- Новые сертификаты (CA + лист + ключ) рассылаются управляющими кадрами
+  `MsgCertUpdate`; клиент валидирует их (подпись листа новым CA, срок
+  действия, порядковый номер `iter` против устаревших кадров) и пишет
+  атомарно (temp + fsync + rename), затем подтверждает `MsgCertAck`.
+- Через 2 секунды сервер шлёт `MsgReconnect`; клиент переподключается с
+  новыми сертификатами. Пакетный обмен продолжается без потерь.
+- `VerifyPeerCertificate` клиента и `ClientCAs` сервера берутся из
+  текущего CA хранилища — после смены `ca.crt` обе стороны доверяют
+  новому CA без перезапуска.
+
+Полная ручная ротация CA (раз в год, с перевыпуском server.crt):
+
+```bash
+make certs        # перевыпускает CA (1 год) + server + клиентские листы
+sudo systemctl restart vpn-server   # сервер подхватывает новый CA
+```
+
+Ротация листовых (например, ежедневно в 03:00) — без перезапуска:
+
+```bash
+# /etc/systemd/system/vpn-renew.service
+[Unit]
+Description=Renew VPN leaf certificates
+
+[Service]
+Type=oneshot
+WorkingDirectory=/opt/vpn
+ExecStart=/usr/bin/make certs
+ExecStart=/usr/bin/cp certs/ca.crt certs/ca.key certs/server.crt certs/server.key /etc/vpn/certs/
+ExecStart=/usr/bin/kill -USR1 $(systemctl show -p MainPID --value vpn-server)
+```
+
+```bash
+# /etc/systemd/system/vpn-renew.timer
+[Unit]
+Description=Renew VPN leaf certificates daily
+
+[Timer]
+OnCalendar=*-*-* 03:00:00
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+```bash
+sudo systemctl enable --now vpn-renew.timer
+```
+
+При перевыпуске **CA** (раз в год) обязательно обновляйте и
+`server.crt`/`server.key` — клиенты доверяют новому CA, но сервер должен
+предъявлять сертификат, подписанный им. Листовые сертификаты клиентов
+при ротации CA перевыпускаются автоматически через `cert_push`.
+
+### 12.5. Бэкап и восстановление
+
+Минимальный набор для восстановления:
+
+- `ca.key` + `ca.crt` (иначе нельзя выпускать/проверять сертификаты);
+- `crl.json` (список отозванных);
+- конфиги `/etc/vpn/*.yaml`.
+
+Восстановление: положить файлы на место, перевыпустить клиентские/серверные
+сертификаты при необходимости, `sudo systemctl restart vpn-server`.
+
+### 12.6. Клиент под Windows
+
+Клиент собирается для **Windows 10 2004+** (x64/ARM64) и использует драйвер
+**Wintun** вместо `/dev/net/tun`; адрес/MTU/маршруты настраиваются через
+`netsh`/`route`.
+
+#### Сборка и доставка
+
+```bash
+# Кросс-сборка с Linux (без CGO):
+make build-client-windows            # -> bin/vpn-client.exe
+make wintun-dll                      # официальный wintun.dll (0.14.1) -> bin/
+```
+
+На Windows-машину скопировать:
+
+- `vpn-client.exe` и `wintun.dll` — **рядом друг с другом** (драйвер
+  загружается из каталога исполняемого файла);
+- `configs/client.yaml`;
+- сертификаты: `ca.crt`, `client.crt`, `client.key`.
+
+#### Запуск
+
+Создание Wintun-адаптера и команды `netsh` требуют прав администратора —
+запускайте из консоли «от имени Администратора»:
+
+```bat
+set VPN_CONFIG=configs\client.yaml
+vpn-client.exe
+```
+
+Остановка — `Ctrl+C` (SIGINT).
+
+#### Что происходит при запуске
+
+1. Создаётся Wintun-адаптер с именем `tunnel.device_name` (по умолчанию
+   `tun0`); при повторном запуске существующий адаптер переиспользуется.
+2. Через `netsh` назначаются адрес `client.local_addr`, MTU и метрика
+   интерфейса (5) — туннельные маршруты получают приоритет над маршрутом
+   по умолчанию физического адаптера.
+3. Адрес VPN-сервера (`server_addr`) исключается из туннеля: хост-маршрут
+   `/32` через **физический** интерфейс (`netsh interface ipv4 show route`
+   → `route add ... IF <физический idx>`). Без этого full-tunnel «съедал» бы
+   трафик к самому серверу (route loop).
+4. Защита от утечки IPv6 (при full-tunnel): маршрут `::/0` через
+   туннельный интерфейс (`netsh interface ipv6 add route prefix=::/0
+   interface=<idx> metric=5`) — v6 гасится на сервере, а не уходит мимо VPN.
+5. Маршруты из `network.routes` добавляются через `route add`; если маршрут
+   уже существует — `route change` (аналог `RouteReplace`). Полный туннель —
+   это default-маршрут `0.0.0.0/0` через шлюз.
+6. Хук `network.post_up` выполняется через `cmd.exe` (переменная `%COMSPEC%`).
+7. При завершении адаптер удаляется — адрес и маршруты очищаются
+   автоматически (аналог `post_down`).
+
+Ротация сертификатов (`cert_push`, шаг 12.4) работает на Windows так же,
+как на Linux.
+
+#### Устранение неполадок
+
+| Симптом | Причина | Решение |
+|---|---|---|
+| Ошибка загрузки Wintun при старте | `wintun.dll` не найден | положить `wintun.dll` рядом с `vpn-client.exe` |
+| `Access is denied` при создании адаптера | запуск не от администратора | запустить консоль «от имени Администратора» |
+| Нет доступа в интернет, пакеты не ходят | туннельные маршруты проигрывают по метрике | проверить `route print -4` — VPN-маршруты должны иметь метрику ниже остальных |
+| Full-tunnel: соединение рвётся сразу после старта | нет физического default-маршрута — хост-маршрут для `server_addr` не создан (в логе `cannot exclude server addr from tunnel`) | проверить `netsh interface ipv4 show route` — нужен default `0.0.0.0/0` через физический интерфейс |
+| IPv6-сайты недоступны при активном VPN | ожидаемо: защита от утечки IPv6 (`::/0` через туннель, туннель IPv4-only) | `network.block_ipv6: false` в конфиге клиента (v6 снова пойдёт мимо VPN) |
+| `interface "tun0" not found` | Wintun-адаптер не создан (ошибка была в логах запуска) | проверить лог; имя адаптера в `route print` / `netsh interface ipv4 show interfaces` |
+
+#### Windows-сервис (опционально)
+
+Запуск как службы Windows — через `sc create` (пользователь с правами
+администратора) или Планировщик заданий при входе. Готовая обвязка (манифест
+UAC, self-elevation, режим `svc`) — отдельная задача: `plans/ssl-vpn-go.md`,
+раздел 13, этап 5.
+
+## 13. Чек-лист после установки
+
+- [ ] `/dev/net/tun` существует, `ip tuntap` открывается
+- [ ] Сервер в логе: `listening on :443`, `NAT enabled` (если настроен)
+- [ ] Клиент в логе: `client connected id=<cn> ip=10.0.0.x`
+- [ ] `ping -I tun0 10.0.0.1` — 0% потерь
+- [ ] `ping -I tun0 8.8.8.8` — интернет через VPN (при NAT)
+- [ ] `curl --interface tun0 https://example.com` — работает
+- [ ] Сервис `vpn-server` активен после перезагрузки (`enable`)
+- [ ] Таймер ротации сертификатов активен (при использовании)
+
+## 14. Тестирование проекта
+
+```bash
+make check              # gofmt + go vet + go test -race
+go test ./... -count=1 -race
+bash e2e/run-e2e-docker.sh    # сквозной тест в Docker (ping в обе стороны + iperf3 throughput)
+```
+
+Интеграционные и нагрузочные сценарии — `internal/integration/`
+(`TestClientServerPacketFlow` на TCP, QUIC и `dual`↔`auto`,
+`TestAutoClientFallsBackToTCP`, `TestMTLSRejectsUnknownCertificate`,
+`TestLoadManyClients` — 120 клиентов на обоих транспортах,
+`TestCertRotation` — полный цикл ротации: доставка по кадрам,
+применение клиентом и переподключение без потери пакетов).
+
+Docker E2E дополнительно измеряет пропускную способность туннеля
+**iperf3**-ом в обоих направлениях (сервер → клиент и клиент → сервер,
+по 5 секунд): трафик идёт внутри VPN (`TUN → QUIC/TLS → TUN`), итог
+выводится в `Mbits/sec`. Для ручного замера после поднятия пары
+контейнеров: `docker exec vpn-server iperf3 -c 10.0.0.2 -t 10`.
+
+## 15. Рекомендации по безопасности
+
+1. **Закрывайте порты сервера файрволом**: только клиентские IP и нужные
+   порты. В режиме `dual` VPN-порт (443) должен быть открыт и на TCP, и на
+   UDP; `ssh` и т.п. — только из VPN-подсети.
+2. **`ca.key` не должен попадать на сервер и клиентов** — он нужен только
+   для выпуска сертификатов.
+3. **Не кладите `client.key` клиента в каталог `client_cert_dir`** —
+   туда идут только публичные `.crt`.
+4. **Используйте `firewall_deny`** для защиты внутренних подсетей от
+   VPN-клиентов.
+5. **Листовые сертификаты (24 часа) ротируются автоматически** (шаг 12.4);
+   **CA (1 год)** — раз в год перевыпускайте и обновляйте `server.crt`
+   на сервере. Следите, чтобы timer не пропускал срабатывания
+   (`Persistent=true`).
+6. **Логи**: при `logging.format: json` удобнее централизованный сбор.

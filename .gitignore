@@ -1,0 +1,30 @@
+# --- Секреты и сертификаты ---
+certs/
+crl.json
+*.pem
+*.key
+*.p12
+
+# --- Сборка ---
+bin/
+*.exe
+/vpn-client
+/vpn-server
+/tray
+/client.exe
+/tray.exe
+
+# --- Рабочие каталоги агента (локальные артефакты) ---
+.opencode/
+.tasks/
+.tmp/
+.veai/
+plans/
+
+# --- IDE ---
+.idea/
+*.iml
+.vscode/
+
+# --- ОС ---
+.DS_Store

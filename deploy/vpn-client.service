@@ -1,0 +1,26 @@
+[Unit]
+Description=SSL VPN client (Go)
+Documentation=file:///usr/local/share/doc/vpn/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Клиенту тоже нужен root для создания TUN-интерфейса и настройки маршрутов.
+User=root
+Group=root
+ExecStart=/usr/local/bin/vpn-client
+# Альтернативный путь к конфигу (по умолчанию: configs/client.yaml).
+Environment=VPN_CONFIG=/etc/vpn/client.yaml
+ExecStartPre=/bin/sleep 2
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+NoNewPrivileges=no
+Restart=on-failure
+RestartSec=3
+StandardOutput=journal
+StandardError=journal
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

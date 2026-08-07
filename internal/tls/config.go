@@ -1,0 +1,218 @@
+package tls
+
+import (
+	"crypto/tls"
+	"crypto/x509"
+	"errors"
+	"fmt"
+	"time"
+
+	"vpn/pkg/crypto"
+)
+
+// timeNow изолирует вызов времени (подменяется в тестах при необходимости).
+func timeNow() time.Time { return time.Now() }
+
+// VersionRange — диапазон версий TLS из конфигурации (секция tls).
+// Нулевое поле означает «не задано»: применяется значение по умолчанию (TLS 1.3).
+type VersionRange struct {
+	Min uint16
+	Max uint16
+}
+
+// ParseTLSVersion разбирает имя версии TLS: "1.0"–"1.3" (допустима
+// приставка "TLS", например "TLS1.2"). Пустая строка возвращает 0
+// (значение не задано). Неизвестные версии (включая SSL 3.0 и будущие)
+// отклоняются — лучше явная ошибка конфигурации, чем молчаливое ослабление.
+func ParseTLSVersion(s string) (uint16, error) {
+	switch {
+	case s == "":
+		return 0, nil
+	case s == "1.0" || s == "TLS1.0":
+		return tls.VersionTLS10, nil
+	case s == "1.1" || s == "TLS1.1":
+		return tls.VersionTLS11, nil
+	case s == "1.2" || s == "TLS1.2":
+		return tls.VersionTLS12, nil
+	case s == "1.3" || s == "TLS1.3":
+		return tls.VersionTLS13, nil
+	default:
+		return 0, fmt.Errorf("unsupported TLS version %q (supported: 1.0–1.3)", s)
+	}
+}
+
+// ParseVersionRange разбирает min/max версии TLS из конфигурации.
+// Пустые строки допустимы (используется значение по умолчанию TLS 1.3).
+// Валидация: диапазон [min, max] с учётом дефолтов не должен быть пустым,
+// а версии — принадлежать 1.0–1.3.
+func ParseVersionRange(minStr, maxStr string) (VersionRange, error) {
+	minV, err := ParseTLSVersion(minStr)
+	if err != nil {
+		return VersionRange{}, fmt.Errorf("tls min_version: %w", err)
+	}
+	maxV, err := ParseTLSVersion(maxStr)
+	if err != nil {
+		return VersionRange{}, fmt.Errorf("tls max_version: %w", err)
+	}
+
+	// Применяем дефолты для проверки валидности диапазона.
+	minEff, maxEff := minV, maxV
+	if minEff == 0 {
+		minEff = tls.VersionTLS13
+	}
+	if maxEff == 0 {
+		maxEff = tls.VersionTLS13
+	}
+	if minEff > maxEff {
+		return VersionRange{}, fmt.Errorf("tls version range is empty: min %q > max %q",
+			orDefault(minStr, "1.3"), orDefault(maxStr, "1.3"))
+	}
+
+	return VersionRange{Min: minV, Max: maxV}, nil
+}
+
+func orDefault(s, def string) string {
+	if s == "" {
+		return def
+	}
+	return s
+}
+
+// baseConfig возвращает общую часть TLS-конфигурации.
+// По умолчанию — строго TLS 1.3; версии из vr применяются, если заданы.
+func baseConfig(vr VersionRange) *tls.Config {
+	minV := vr.Min
+	if minV == 0 {
+		minV = tls.VersionTLS13
+	}
+	maxV := vr.Max
+	if maxV == 0 {
+		maxV = tls.VersionTLS13
+	}
+
+	return &tls.Config{
+		MinVersion: minV,
+		MaxVersion: maxV,
+		CipherSuites: []uint16{
+			tls.TLS_AES_256_GCM_SHA384,
+			tls.TLS_CHACHA20_POLY1305_SHA256,
+			tls.TLS_AES_128_GCM_SHA256,
+		},
+	}
+}
+
+// NewServerTLSConfig creates a server TLS configuration with mTLS enabled.
+// It requires clients to present valid certificates signed by the given CA.
+// Статическая версия: сертификаты читаются один раз при создании.
+// Для поддержки ротации сертификатов используйте NewServerConfig.
+func NewServerTLSConfig(certFile, keyFile, caFile string) (*tls.Config, error) {
+	config, _, err := NewServerConfig(certFile, keyFile, caFile, "")
+	if err != nil {
+		return nil, err
+	}
+	return config, nil
+}
+
+// NewClientTLSConfig creates a client TLS configuration.
+// It verifies the server certificate against the CA, its validity period
+// and (если serverName не пуст) его hostname/SNI по SAN сертификата.
+// Статическая версия: сертификаты читаются один раз при создании.
+// Для поддержки ротации сертификатов используйте NewClientConfig.
+func NewClientTLSConfig(certFile, keyFile, caFile, serverName string) (*tls.Config, error) {
+	config, _, err := NewClientConfig(certFile, keyFile, caFile, serverName)
+	if err != nil {
+		return nil, err
+	}
+	return config, nil
+}
+
+// NewServerConfig создаёт серверный TLS-конфиг с поддержкой ротации
+// сертификатов: сертификат, CA и CRL перечитываются с диска при каждом
+// handshake (через CertStore). Возвращает конфиг и хранилище.
+// Опционально задаётся диапазон версий TLS (по умолчанию — TLS 1.3).
+func NewServerConfig(certFile, keyFile, caFile, crlFile string, vr ...VersionRange) (*tls.Config, *CertStore, error) {
+	store, err := NewCertStore(certFile, keyFile, caFile, crlFile)
+	if err != nil {
+		return nil, nil, err
+	}
+
+	rangeV := VersionRange{}
+	if len(vr) > 0 {
+		rangeV = vr[0]
+	}
+
+	config := baseConfig(rangeV)
+	// GetConfigForClient пересобирает конфиг на каждый handshake:
+	// ClientCAs (пул доверенных корней для клиентских сертификатов)
+	// формируется из актуального состояния хранилища, поэтому после
+	// ротации CA сервер принимает сертификаты нового CA без перезапуска.
+	config.GetConfigForClient = func(*tls.ClientHelloInfo) (*tls.Config, error) {
+		cfg := baseConfig(rangeV)
+		cfg.GetCertificate = store.GetCertificate
+		cfg.ClientAuth = tls.RequireAndVerifyClientCert
+		cfg.ClientCAs = store.ClientCAs()
+		return cfg, nil
+	}
+
+	return config, store, nil
+}
+
+// NewClientConfig создаёт клиентский TLS-конфиг с поддержкой ротации
+// сертификатов: сертификат и CA перечитываются с диска при каждом
+// handshake (через CertStore), а также могут быть обновлены через
+// store.ApplyBundle. serverName используется для hostname-проверки
+// серверного сертификата (SAN). Возвращает конфиг и хранилище.
+// Опционально задаётся диапазон версий TLS (по умолчанию — TLS 1.3).
+func NewClientConfig(certFile, keyFile, caFile, serverName string, vr ...VersionRange) (*tls.Config, *CertStore, error) {
+	store, err := NewCertStore(certFile, keyFile, caFile, "")
+	if err != nil {
+		return nil, nil, err
+	}
+	return ClientTLSConfig(store, serverName, vr...), store, nil
+}
+
+// ClientTLSConfig собирает клиентский TLS-конфиг поверх уже созданного
+// хранилища. Позволяет пересобрать конфиг после ApplyBundle (например,
+// при каждом dial клиента) без повторного чтения файлов.
+// serverName — ожидаемое имя сервера для hostname-проверки (SAN).
+// Опционально задаётся диапазон версий TLS (по умолчанию — TLS 1.3).
+func ClientTLSConfig(store *CertStore, serverName string, vr ...VersionRange) *tls.Config {
+	rangeV := VersionRange{}
+	if len(vr) > 0 {
+		rangeV = vr[0]
+	}
+
+	config := baseConfig(rangeV)
+	config.GetClientCertificate = store.GetClientCertificate
+	config.InsecureSkipVerify = true // проверку выполняем сами — см. VerifyPeerCertificate
+	config.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
+		if len(rawCerts) == 0 {
+			return errors.New("tls: no server certificate presented")
+		}
+		cert, err := x509.ParseCertificate(rawCerts[0])
+		if err != nil {
+			return err
+		}
+		ca := store.CA()
+		if ca == nil {
+			return errors.New("tls: no CA loaded")
+		}
+		if err := crypto.VerifyCertificate(cert, ca); err != nil {
+			return err
+		}
+		// Проверяем срок действия серверного сертификата.
+		now := timeNow()
+		if now.Before(cert.NotBefore) || now.After(cert.NotAfter) {
+			return errors.New("tls: server certificate expired")
+		}
+		// Проверяем identity: сертификат должен быть выпущен для
+		// ожидаемого сервера (DNSNames либо IPAddresses в SAN).
+		if serverName != "" {
+			if err := cert.VerifyHostname(serverName); err != nil {
+				return fmt.Errorf("tls: server certificate hostname mismatch: %w", err)
+			}
+		}
+		return nil
+	}
+	return config
+}

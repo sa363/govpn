@@ -1,0 +1,51 @@
+client:
+  server_addr: "vpn.example.com:443"
+  # Транспорт: "tcp", "quic" или "auto" (QUIC-first с переключением на TCP
+  # при ошибке установления соединения). Пустое значение = "auto".
+  transport: "auto"
+  cert_file: "certs/client.crt"
+  key_file: "certs/client.key"
+  ca_file: "certs/ca.crt"
+  tun_device: "tun0"
+  # local_addr — лишь «запрос»: сервер при подключении назначает клиенту
+  # адрес из пула (network.subnet) и сообщает его (MsgAssignIP); клиент
+  # применяет выданный адрес как фактический адрес интерфейса.
+  local_addr: "10.0.0.2"
+  remote_addr: "10.0.0.1"
+  mtu: 1400
+
+tls:
+  min_version: "1.3"
+  max_version: "1.3"
+
+tunnel:
+  device_name: "tun0"
+  mode: "tun"
+  mtu: 1400
+
+network:
+  subnet: "10.0.0.0/24"
+  gateway: "10.0.0.1"
+  dns_servers:
+    - "8.8.8.8"
+    - "8.8.4.4"
+  # Маршруты через туннель. Краткая форма (строка = сеть назначения):
+  # routes:
+  #   - "10.20.0.0/16"
+  #   - "192.168.10.0/24"
+  # Полная форма (с шлюзом):
+  # routes:
+  #   - destination: "10.20.0.0/16"
+  #     gateway: "10.0.0.1"
+  # Ключ отсутствует → полный туннель (default route через VPN).
+  # Явный пустой список `routes: []` → никаких маршрутов.
+  # Защита от утечки IPv6: туннель IPv4-only, поэтому исходящий IPv6 по
+  # умолчанию блокируется (::/0 через туннель) при полном туннеле — иначе
+  # v6-трафик уходил бы мимо VPN. Явный блокирует/разрешает при любых
+  # маршрутах:
+  # block_ipv6: true
+
+logging:
+  level: "info"
+  format: "text"
+  output: "stderr"

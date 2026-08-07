@@ -1,0 +1,14 @@
+# Конфигурация gitleaks: используется pre-commit хуком, `make gitleaks`
+# и job'ом gitleaks в CI. По умолчанию — встроенные правила gitleaks.
+#
+# Точечные исключения добавлять только осознанно:
+# [allowlist]
+# description = "Синтетические значения в тестовых фикстурах"
+# paths = [
+#   '''testdata/.*''',
+# ]
+
+title = "gitleaks config"
+
+[extend]
+useDefault = true

@@ -1,0 +1,51 @@
+name: CI
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+
+jobs:
+  linux:
+    name: Linux (build + vet + tests)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+      - name: Vet
+        run: go vet ./...
+      - name: Tests (race)
+        run: go test ./... -count=1 -race
+
+  gitleaks:
+    # Сканирование секретов: блокирует push/PR при утечках.
+    # Локально то же самое делает pre-commit хук (см. .pre-commit-config.yaml).
+    name: Gitleaks (secret scan)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+  windows:
+    # Клиент под Windows: сборка, статический анализ и тесты.
+    # Полноценный E2E-прогон с Wintun недоступен на GitHub runner
+    # (нужен Администратор + реальный драйвер) — выполняется вручную.
+    name: Windows client (build + vet + tests)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.25"
+      - name: Build client
+        run: go build ./cmd/client
+      - name: Vet
+        run: go vet ./...
+      - name: Tests (race)
+        run: go test ./... -count=1 -race

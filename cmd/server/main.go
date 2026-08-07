@@ -1,0 +1,207 @@
+//go:build linux
+// +build linux
+
+package main
+
+import (
+	"context"
+	"fmt"
+	"log/slog"
+	"net"
+	"os"
+	"os/signal"
+	"path/filepath"
+	"syscall"
+
+	"vpn/internal/auth"
+	"vpn/internal/config"
+	"vpn/internal/router"
+	"vpn/internal/server"
+	"vpn/internal/tls"
+	"vpn/internal/tunnel"
+	"vpn/pkg/logger"
+)
+
+func main() {
+	log := logger.New("info", "text", os.Stderr)
+
+	cfgPath := os.Getenv("VPN_CONFIG")
+	if cfgPath == "" {
+		cfgPath = "configs/server.yaml"
+	}
+
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		fmt.Fprintf(os.Stderr, "failed to load config: %v\n", err)
+		os.Exit(1)
+	}
+
+	if cfg.Server == nil {
+		fmt.Fprintln(os.Stderr, "config must define a server section")
+		os.Exit(1)
+	}
+
+	log.Info("starting SSL VPN server",
+		"listen_addr", cfg.Server.ListenAddr,
+		"mtu", cfg.Server.MTU,
+	)
+
+	ctx, stop := signal.NotifyContext(context.Background(), syscall.SIGINT, syscall.SIGTERM)
+	defer stop()
+
+	if err := runServer(ctx, cfg, log); err != nil {
+		log.Error("server error", "error", err)
+		os.Exit(1)
+	}
+}
+
+func runServer(ctx context.Context, cfg *config.Config, log *slog.Logger) error {
+	// TLS конфигурация с mTLS и поддержкой ротации сертификатов.
+	crlPath := filepath.Join(filepath.Dir(cfg.Server.CAFile), "crl.json")
+
+	// Диапазон версий TLS из секции tls (по умолчанию — строго TLS 1.3).
+	var vr tls.VersionRange
+	if cfg.TLS != nil {
+		var err error
+		vr, err = tls.ParseVersionRange(cfg.TLS.MinVersion, cfg.TLS.MaxVersion)
+		if err != nil {
+			return err
+		}
+	}
+
+	tlsConfig, certStore, err := tls.NewServerConfig(cfg.Server.CertFile, cfg.Server.KeyFile, cfg.Server.CAFile, crlPath, vr)
+	if err != nil {
+		return fmt.Errorf("tls config: %w", err)
+	}
+
+	// Параметры сети и TUN-интерфейса.
+	subnet, gateway, err := parseNetwork(cfg.Network)
+	if err != nil {
+		return err
+	}
+
+	devName, mtu := tunSettings(cfg)
+
+	tunDev, err := tunnel.NewTUN(devName, mtu)
+	if err != nil {
+		return fmt.Errorf("create TUN device: %w", err)
+	}
+
+	// Настройка интерфейса: адрес шлюза + MTU.
+	if err := tunnel.ConfigureInterface(devName, &tunnel.InterfaceConfig{
+		Address: (&net.IPNet{IP: gateway, Mask: subnet.Mask}).String(),
+		MTU:     mtu,
+	}); err != nil {
+		_ = tunDev.Close()
+		return fmt.Errorf("configure TUN interface: %w", err)
+	}
+
+	// NAT для выхода клиентов в интернет (опционально).
+	if cfg.Network != nil && cfg.Network.NAT {
+		natIface := cfg.Network.NATInterface
+		if err := tunnel.EnableNAT(cfg.Network.Subnet, natIface); err != nil {
+			log.Warn("NAT enabled in config but could not be applied; clients will not reach the internet",
+				"error", err)
+		} else {
+			log.Info("NAT enabled for VPN subnet", "subnet", cfg.Network.Subnet, "interface", natIface)
+		}
+	}
+
+	// Firewall: запрет доступа VPN-клиентов к выбранным сетям (опционально).
+	if cfg.Network != nil && len(cfg.Network.FirewallDeny) > 0 {
+		if err := tunnel.ConfigureFirewall(cfg.Network.Subnet, cfg.Network.FirewallDeny); err != nil {
+			log.Warn("firewall_deny configured but could not be applied",
+				"error", err)
+		} else {
+			log.Info("firewall rules applied for VPN subnet",
+				"subnet", cfg.Network.Subnet,
+				"deny", cfg.Network.FirewallDeny)
+		}
+	}
+
+	// Аутентификатор по сертификатам CA + CRL.
+	authenticator, err := auth.NewCertAuthenticator(cfg.Server.CAFile, crlPath, subnet, gateway)
+	if err != nil {
+		_ = tunDev.Close()
+		return fmt.Errorf("init auth: %w", err)
+	}
+
+	// Маршрутизатор между клиентами.
+	route := router.NewRouter(subnet)
+
+	// VPN-сервер.
+	srv, err := server.New(cfg.Server, tlsConfig, tunDev, authenticator, route, log)
+	if err != nil {
+		_ = tunDev.Close()
+		return err
+	}
+	srv.SetCertStore(certStore)
+
+	if err := srv.Start(); err != nil {
+		_ = tunDev.Close()
+		return err
+	}
+
+	log.Info("SSL VPN server started",
+		"tun", devName,
+		"subnet", subnet.String(),
+		"gateway", gateway.String())
+
+	// Ручная ротация сертификатов по SIGUSR1 (полезно после обновления
+	// ca.crt/server.crt на диске, когда cert_watch_interval выключен).
+	usr1 := make(chan os.Signal, 1)
+	signal.Notify(usr1, syscall.SIGUSR1)
+	defer signal.Stop(usr1)
+	go func() {
+		for range usr1 {
+			log.Info("SIGUSR1 received, pushing certificates")
+			if err := srv.PushCerts(); err != nil {
+				log.Error("cert push failed", "error", err)
+			}
+		}
+	}()
+
+	<-ctx.Done()
+	log.Info("server shutting down")
+	return srv.Close()
+}
+
+// parseNetwork разбирает подсеть и адрес шлюза из конфигурации.
+func parseNetwork(nc *config.NetworkConfig) (*net.IPNet, net.IP, error) {
+	if nc == nil || nc.Subnet == "" || nc.Gateway == "" {
+		return nil, nil, fmt.Errorf("network config requires subnet and gateway")
+	}
+
+	_, subnet, err := net.ParseCIDR(nc.Subnet)
+	if err != nil {
+		return nil, nil, fmt.Errorf("parse subnet %q: %w", nc.Subnet, err)
+	}
+
+	gateway := net.ParseIP(nc.Gateway)
+	if gateway == nil {
+		return nil, nil, fmt.Errorf("parse gateway %q: invalid IP", nc.Gateway)
+	}
+
+	if !subnet.Contains(gateway) {
+		return nil, nil, fmt.Errorf("gateway %s is outside subnet %s", gateway, subnet)
+	}
+
+	return subnet, gateway, nil
+}
+
+// tunSettings возвращает имя устройства и MTU с приоритетом tunnel-секции.
+func tunSettings(cfg *config.Config) (string, int) {
+	name := "vpn0"
+	mtu := 1400
+
+	if cfg.Tunnel != nil && cfg.Tunnel.DeviceName != "" {
+		name = cfg.Tunnel.DeviceName
+	}
+	if cfg.Tunnel != nil && cfg.Tunnel.MTU > 0 {
+		mtu = cfg.Tunnel.MTU
+	} else if cfg.Server != nil && cfg.Server.MTU > 0 {
+		mtu = cfg.Server.MTU
+	}
+
+	return name, mtu
+}

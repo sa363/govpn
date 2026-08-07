@@ -1,0 +1,30 @@
+[Unit]
+Description=SSL VPN server (Go)
+Documentation=file:///usr/local/share/doc/vpn/README.md
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+# Запускается от root: для TUN-интерфейса нужны привилегии.
+User=root
+Group=root
+ExecStart=/usr/local/bin/vpn-server
+# Альтернативный путь к конфигу (по умолчанию: configs/server.yaml).
+Environment=VPN_CONFIG=/etc/vpn/server.yaml
+# Небольшая задержка перед стартом, чтобы сеть точно была поднята.
+ExecStartPre=/bin/sleep 2
+# Основные привилегии: создание TUN-устройства и настройка iptables.
+AmbientCapabilities=CAP_NET_ADMIN CAP_NET_RAW
+CapabilityBoundingSet=CAP_NET_ADMIN CAP_NET_RAW
+NoNewPrivileges=no
+Restart=on-failure
+RestartSec=3
+# Логирование через journald.
+StandardOutput=journal
+StandardError=journal
+# Защита от ресурсных проблем.
+LimitNOFILE=65536
+
+[Install]
+WantedBy=multi-user.target

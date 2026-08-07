@@ -1,0 +1,175 @@
+package config
+
+import (
+	"errors"
+	"fmt"
+	"os"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+// Config holds the top-level VPN configuration.
+type Config struct {
+	Server  *ServerConfig  `yaml:"server,omitempty"`
+	Client  *ClientConfig  `yaml:"client,omitempty"`
+	TLS     *TLSConfig     `yaml:"tls,omitempty"`
+	Tunnel  *TunnelConfig  `yaml:"tunnel,omitempty"`
+	Network *NetworkConfig `yaml:"network,omitempty"`
+	Logging *LoggingConfig `yaml:"logging,omitempty"`
+}
+
+// ServerConfig holds server-specific settings.
+type ServerConfig struct {
+	ListenAddr string `yaml:"listen_addr"`
+	// Transport — режим прослушивания: "tcp", "quic" или "dual"
+	// (TCP+UDP на одном порту). Пустое значение означает "dual".
+	Transport     string `yaml:"transport,omitempty"`
+	CertFile      string `yaml:"cert_file"`
+	KeyFile       string `yaml:"key_file"`
+	CAFile        string `yaml:"ca_file"`
+	ClientCertDir string `yaml:"client_cert_dir,omitempty"`
+	MaxClients    int    `yaml:"max_clients,omitempty"`
+	DefaultSubnet string `yaml:"default_subnet,omitempty"`
+	MTU           int    `yaml:"mtu,omitempty"`
+	// CAKeyFile — ключ корневого CA. Требуется для автоматической
+	// ротации клиентских сертификатов (cert_push): сервер выпускает
+	// новые листовые сертификаты от этого CA и рассылает их клиентам.
+	CAKeyFile string `yaml:"ca_key_file,omitempty"`
+	// CertPush — включить доставку обновлённых сертификатов
+	// подключённым клиентам (по управляющим кадрам). Требует ca_key_file.
+	CertPush bool `yaml:"cert_push,omitempty"`
+	// CertWatchInterval — период проверки изменений файлов сертификатов
+	// (server.crt/ca.crt). При обнаружении изменений сервер автоматически
+	// рассылает клиентам новые сертификаты. 0 — авто-ротация отключена
+	// (можно запустить вручную по SIGUSR1).
+	CertWatchInterval time.Duration `yaml:"cert_watch_interval,omitempty"`
+	// LeafValidity — срок действия листовых сертификатов, выпускаемых
+	// при ротации. Пустое значение — 24 часа.
+	LeafValidity time.Duration `yaml:"leaf_validity,omitempty"`
+}
+
+// ClientConfig holds client-specific settings.
+type ClientConfig struct {
+	ServerAddr string `yaml:"server_addr"`
+	// Transport — режим соединения: "tcp", "quic" или "auto"
+	// (QUIC с автоматическим переключением на TCP). Пустое значение
+	// означает "auto".
+	Transport  string `yaml:"transport,omitempty"`
+	CertFile   string `yaml:"cert_file"`
+	KeyFile    string `yaml:"key_file"`
+	CAFile     string `yaml:"ca_file"`
+	TUNDevice  string `yaml:"tun_device,omitempty"`
+	LocalAddr  string `yaml:"local_addr,omitempty"`
+	RemoteAddr string `yaml:"remote_addr,omitempty"`
+	MTU        int    `yaml:"mtu,omitempty"`
+}
+
+// TLSConfig holds TLS/mTLS settings.
+type TLSConfig struct {
+	MinVersion   string   `yaml:"min_version,omitempty"`
+	MaxVersion   string   `yaml:"max_version,omitempty"`
+	CipherSuites []string `yaml:"cipher_suites,omitempty"`
+	CertFile     string   `yaml:"cert_file,omitempty"`
+	KeyFile      string   `yaml:"key_file,omitempty"`
+	CAFile       string   `yaml:"ca_file,omitempty"`
+	ClientAuth   string   `yaml:"client_auth,omitempty"`
+}
+
+// TunnelConfig holds TUN/TAP interface settings.
+type TunnelConfig struct {
+	DeviceName string `yaml:"device_name,omitempty"`
+	Mode       string `yaml:"mode,omitempty"`
+	MTU        int    `yaml:"mtu,omitempty"`
+	UpScript   string `yaml:"up_script,omitempty"`
+	DownScript string `yaml:"down_script,omitempty"`
+}
+
+// NetworkConfig holds network routing and NAT settings.
+type NetworkConfig struct {
+	Subnet       string   `yaml:"subnet,omitempty"`
+	Gateway      string   `yaml:"gateway,omitempty"`
+	DNSServers   []string `yaml:"dns_servers,omitempty"`
+	NAT          bool     `yaml:"nat,omitempty"`
+	NATInterface string   `yaml:"nat_interface,omitempty"`
+	// FirewallDeny — сети (CIDR), доступ к которым запрещён VPN-клиентам
+	// (например, защита внутренних подсетей). Правила FORWARD DROP
+	// ставятся до разрешающих.
+	FirewallDeny []string `yaml:"firewall_deny,omitempty"`
+	Routes       []Route  `yaml:"routes,omitempty"`
+	// BlockIPv6 — защита от утечки IPv6: маршрут ::/0 через туннель.
+	// По умолчанию (nil) включается при полном туннеле (default-маршрут):
+	// туннель IPv4-only, и без блокировки v6-трафик уходил бы мимо VPN.
+	// Явные true/false переопределяют поведение при любых маршрутах.
+	BlockIPv6 *bool  `yaml:"block_ipv6,omitempty"`
+	PostUp    string `yaml:"post_up,omitempty"`
+	PostDown  string `yaml:"post_down,omitempty"`
+}
+
+// Route представляет статический маршрут в конфигурации.
+type Route struct {
+	// Destination — сеть назначения в CIDR (например "10.20.0.0/16").
+	Destination string `yaml:"destination"`
+	// Gateway — адрес шлюза; пустое значение означает прямой маршрут.
+	Gateway string `yaml:"gateway,omitempty"`
+}
+
+// UnmarshalYAML поддерживает два формата маршрута:
+//
+//	# краткая форма — прямой маршрут через туннель
+//	routes:
+//	  - "10.20.0.0/16"
+//
+//	# полная форма — с опциональным шлюзом
+//	routes:
+//	  - destination: "10.20.0.0/16"
+//	    gateway: "10.0.0.1"
+func (r *Route) UnmarshalYAML(node *yaml.Node) error {
+	switch node.Kind {
+	case yaml.ScalarNode:
+		// Краткая форма: строка — сеть назначения.
+		if node.Tag != "!!str" {
+			return fmt.Errorf("route must be a string (\"10.0.0.0/8\") or a mapping {destination, gateway}, got %s", node.ShortTag())
+		}
+		r.Destination = node.Value
+		return nil
+	case yaml.MappingNode:
+		// Полная форма: destination + опциональный gateway.
+		// Отдельный тип без UnmarshalYAML избегает рекурсии.
+		type plain Route
+		var raw plain
+		if err := node.Decode(&raw); err != nil {
+			return fmt.Errorf("route: %w", err)
+		}
+		*r = Route(raw)
+		return nil
+	default:
+		return fmt.Errorf("route must be a string (\"10.0.0.0/8\") or a mapping {destination, gateway}, got %s", node.ShortTag())
+	}
+}
+
+// LoggingConfig holds logging settings.
+type LoggingConfig struct {
+	Level  string `yaml:"level,omitempty"`
+	Format string `yaml:"format,omitempty"`
+	Output string `yaml:"output,omitempty"`
+}
+
+// Load reads a YAML configuration file and returns a Config.
+func Load(path string) (*Config, error) {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return nil, err
+	}
+
+	var cfg Config
+	if err := yaml.Unmarshal(data, &cfg); err != nil {
+		return nil, err
+	}
+
+	if cfg.Server == nil && cfg.Client == nil {
+		return nil, errors.New("config must define either server or client section")
+	}
+
+	return &cfg, nil
+}
