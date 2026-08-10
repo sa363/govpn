@@ -3,7 +3,8 @@
 GO      ?= go
 BIN_DIR ?= bin
 
-.PHONY: all build build-server build-client build-client-windows build-tray-windows \
+.PHONY: all build build-server build-client build-client-windows build-client-mipsle \
+        build-tray-windows \
         wintun-dll \
         test vet-windows vet fmt check \
         hooks gitleaks \
@@ -13,7 +14,7 @@ BIN_DIR ?= bin
 all: build
 
 ## Сборка бинарников в bin/
-build: build-server build-client
+build: build-server build-client build-utils build-client-windows build-tray-windows
 
 build-server:
 	@mkdir -p $(BIN_DIR)
@@ -23,10 +24,24 @@ build-client:
 	@mkdir -p $(BIN_DIR)
 	$(GO) build -o $(BIN_DIR)/vpn-client ./cmd/client
 
+build-utils:
+	@mkdir -p $(BIN_DIR)
+	$(GO) build -o $(BIN_DIR)/genca ./scripts/genca
+	$(GO) build -o $(BIN_DIR)/genclient ./scripts/genclient
+	$(GO) build -o $(BIN_DIR)/genserver ./scripts/genserver
+	$(GO) build -o $(BIN_DIR)/revoke ./scripts/revoke
+
 ## Кросс-сборка клиента для Windows (без CGO)
 build-client-windows:
 	@mkdir -p $(BIN_DIR)
 	GOOS=windows GOARCH=amd64 $(GO) build -o $(BIN_DIR)/vpn-client.exe ./cmd/client
+
+## Кросс-сборка клиента для Keenetic KN-3010 (MT7621, MIPS 1004Kc, softfloat).
+## KeeneticOS 4.x, вшивка в прошивку через Keenetic SDK (см. docs/plans/keenetic-kn3010-opkg.md)
+build-client-mipsle:
+	@mkdir -p $(BIN_DIR)
+	GOOS=linux GOARCH=mipsle GOMIPS=softfloat CGO_ENABLED=0 $(GO) build -trimpath \
+		-o $(BIN_DIR)/vpn-client-mipsle ./cmd/client
 
 ## Кросс-сборка tray для Windows (без CGO, GUI-подпросистема).
 ## vpn-tray.exe ожидает vpn-client.exe рядом с собой (см. docs/tray.md).
