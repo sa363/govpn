@@ -13,6 +13,10 @@ bin/
 /tray
 /client.exe
 /tray.exe
+/scripts/genca/genca
+/scripts/genserver/genserver
+/scripts/genclient/genclient
+/scripts/revoke/revoke
 
 # --- Рабочие каталоги агента (локальные артефакты) ---
 .opencode/

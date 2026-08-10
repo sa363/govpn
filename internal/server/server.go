@@ -116,15 +116,17 @@ func (s *Server) Start() error {
 	}
 	go s.readTUN()
 
-	// Автоматическая ротация сертификатов (если включена и настроена).
-	if s.cfg.CertPush && s.store != nil && s.cfg.CAKeyFile != "" {
-		if s.cfg.CertWatchInterval > 0 {
-			s.wg.Add(1)
-			go s.watchCerts()
-			s.log.Info("cert auto-rotation enabled",
-				"interval", s.cfg.CertWatchInterval,
-				"leaf_validity", s.cfg.LeafValidity)
-		}
+	// Автоматическая ротация сертификатов: перечитывает серверный
+	// сертификат/CA/CRL независимо от cert_push (достаточно хранилища
+	// и интервала). Рассылка клиентских листовых — только при
+	// включённом cert_push (см. Rotate).
+	if s.store != nil && s.cfg.CertWatchInterval > 0 {
+		s.wg.Add(1)
+		go s.watchCerts()
+		s.log.Info("cert auto-rotation enabled",
+			"interval", s.cfg.CertWatchInterval,
+			"cert_push", s.cfg.CertPush,
+			"leaf_validity", s.cfg.LeafValidity)
 	}
 
 	return nil

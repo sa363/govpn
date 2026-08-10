@@ -1,0 +1,347 @@
+// Тесты ротации сертификатов сервера: ReloadCerts/Rotate работают
+// независимо от cert_push (ротация серверного сертификата/CA без
+// рассылки клиентских листовых), а watchCerts запускается и без
+// включённого cert_push/ca_key_file.
+package server
+
+import (
+	"bytes"
+	"crypto/ecdsa"
+	"crypto/tls"
+	"crypto/x509"
+	"encoding/pem"
+	"io"
+	"log/slog"
+	"net"
+	"os"
+	"path/filepath"
+	"sync"
+	"testing"
+	"time"
+
+	"vpn/internal/auth"
+	"vpn/internal/config"
+	"vpn/internal/router"
+	vtls "vpn/internal/tls"
+	"vpn/internal/tunnel"
+	"vpn/pkg/crypto"
+)
+
+// mockTUN — минимальная реализация tunnel.Tunnel для юнит-тестов.
+// Read блокируется до Close (имитация устройства без трафика).
+type mockTUN struct {
+	closed chan struct{}
+	once   sync.Once
+}
+
+func newMockTUN() *mockTUN { return &mockTUN{closed: make(chan struct{})} }
+
+func (m *mockTUN) Read(p []byte) (int, error) {
+	<-m.closed
+	return 0, tunnel.ErrTUNClosed
+}
+
+func (m *mockTUN) Write(p []byte) (int, error) { return 0, tunnel.ErrTUNClosed }
+
+func (m *mockTUN) Close() error {
+	m.once.Do(func() { close(m.closed) })
+	return nil
+}
+
+func (m *mockTUN) Name() string { return "vpn0" }
+func (m *mockTUN) MTU() int     { return 1400 }
+
+// writePEMFile записывает PEM-блок в файл.
+func writePEMFile(t *testing.T, path, blockType string, der []byte) {
+	t.Helper()
+	if err := os.WriteFile(path, pem.EncodeToMemory(&pem.Block{Type: blockType, Bytes: der}), 0o600); err != nil {
+		t.Fatalf("write %s: %v", path, err)
+	}
+}
+
+// writeECKey записывает EC-приватный ключ в PEM ("EC PRIVATE KEY").
+func writeECKey(t *testing.T, path string, key *ecdsa.PrivateKey) {
+	t.Helper()
+	der, err := x509.MarshalECPrivateKey(key)
+	if err != nil {
+		t.Fatalf("marshal EC key: %v", err)
+	}
+	writePEMFile(t, path, "EC PRIVATE KEY", der)
+}
+
+// writeServerCert генерирует серверный сертификат для 127.0.0.1 и
+// записывает его в файлы.
+func writeServerCert(t *testing.T, caCert *x509.Certificate, caKey *ecdsa.PrivateKey, certFile, keyFile string) {
+	t.Helper()
+	srv, err := crypto.GenerateServerCert(caCert, caKey, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("generate server cert: %v", err)
+	}
+	writePEMFile(t, certFile, "CERTIFICATE", srv.Certificate[0])
+	writeECKey(t, keyFile, srv.PrivateKey.(*ecdsa.PrivateKey))
+}
+
+// genServerPKI генерирует CA и серверный сертификат в заданном каталоге
+// и возвращает пути к файлам, а также CA (сертификат и ключ) для
+// перевыпуска серверного сертификата в тестах.
+func genServerPKI(t *testing.T, dir, caName string) (caFile string, caCert *x509.Certificate, caKey *ecdsa.PrivateKey, srvCertFile, srvKeyFile string) {
+	t.Helper()
+	caCert, caKey, err := crypto.GenerateCA(caName)
+	if err != nil {
+		t.Fatalf("generate CA: %v", err)
+	}
+	caFile = filepath.Join(dir, "ca.crt")
+	writePEMFile(t, caFile, "CERTIFICATE", caCert.Raw)
+
+	srvCertFile = filepath.Join(dir, "server.crt")
+	srvKeyFile = filepath.Join(dir, "server.key")
+	writeServerCert(t, caCert, caKey, srvCertFile, srvKeyFile)
+	return caFile, caCert, caKey, srvCertFile, srvKeyFile
+}
+
+// rotateServerCert перезаписывает server.crt/server.key и дожидается,
+// пока mtime файла изменится: RefreshIfChanged опирается на mtime, а
+// быстрая последовательная запись может сохранить прежнюю метку.
+func rotateServerCert(t *testing.T, caCert *x509.Certificate, caKey *ecdsa.PrivateKey, certFile, keyFile string) {
+	t.Helper()
+	st, err := os.Stat(certFile)
+	if err != nil {
+		t.Fatalf("stat %s: %v", certFile, err)
+	}
+	deadline := time.Now().Add(3 * time.Second)
+	for {
+		writeServerCert(t, caCert, caKey, certFile, keyFile)
+		newSt, err := os.Stat(certFile)
+		if err == nil && !newSt.ModTime().Equal(st.ModTime()) {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("server.crt mtime did not change after rewrite")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// storeLeafDER возвращает DER листового сертификата из хранилища.
+func storeLeafDER(t *testing.T, store *vtls.CertStore) []byte {
+	t.Helper()
+	cert, err := store.GetCertificate(nil)
+	if err != nil {
+		t.Fatalf("get certificate: %v", err)
+	}
+	if len(cert.Certificate) == 0 {
+		t.Fatal("store has no certificate DER")
+	}
+	return cert.Certificate[0]
+}
+
+// newTestServer собирает VPN-сервер с hot-reload хранилищем, mock TUN
+// и реальным аутентификатором (CA + CRL). Возвращает сервер и
+// аутентификатор (для проверки ReloadCA).
+func newTestServer(t *testing.T, cfg *config.ServerConfig, tlsCfg *tls.Config, store *vtls.CertStore) (*Server, *auth.CertAuthenticator) {
+	t.Helper()
+	if cfg.ListenAddr == "" {
+		cfg.ListenAddr = "127.0.0.1:0"
+	}
+	if cfg.Transport == "" {
+		cfg.Transport = "tcp"
+	}
+	if cfg.MTU <= 0 {
+		cfg.MTU = 1400
+	}
+	_, subnet, _ := net.ParseCIDR("10.0.0.0/24")
+	authenticator, err := auth.NewCertAuthenticator(cfg.CAFile, filepath.Join(filepath.Dir(cfg.CAFile), "crl.json"), subnet, net.ParseIP("10.0.0.1"))
+	if err != nil {
+		t.Fatalf("init auth: %v", err)
+	}
+	srv, err := New(cfg, tlsCfg, newMockTUN(), authenticator, router.NewRouter(subnet), discardingLogger())
+	if err != nil {
+		t.Fatalf("create server: %v", err)
+	}
+	if store != nil {
+		srv.SetCertStore(store)
+	}
+	return srv, authenticator
+}
+
+// discardingLogger — логгер без вывода.
+func discardingLogger() *slog.Logger {
+	return slog.New(slog.NewTextHandler(io.Discard, nil))
+}
+
+// TestRotateServerCertWithoutCertPush проверяет ротацию серверного
+// сертификата через Rotate при выключенном cert_push: смена
+// server.crt/server.key на диске подхватывается без перезапуска.
+func TestRotateServerCertWithoutCertPush(t *testing.T) {
+	dir := t.TempDir()
+	caFile, caCert, caKey, srvCert, srvKey := genServerPKI(t, dir, "VPN Test CA v1")
+
+	srvTLS, store, err := vtls.NewServerConfig(srvCert, srvKey, caFile, "")
+	if err != nil {
+		t.Fatalf("server TLS config: %v", err)
+	}
+
+	// Сервер БЕЗ cert_push и ca_key_file — ротация серверного
+	// сертификата должна работать и в этом случае.
+	srv, _ := newTestServer(t, &config.ServerConfig{CAFile: caFile}, srvTLS, store)
+
+	before := storeLeafDER(t, store)
+
+	// Перевыпускаем server.crt/server.key от того же CA.
+	rotateServerCert(t, caCert, caKey, srvCert, srvKey)
+
+	if err := srv.Rotate(); err != nil {
+		t.Fatalf("Rotate without cert_push: %v", err)
+	}
+
+	after := storeLeafDER(t, store)
+	if bytes.Equal(before, after) {
+		t.Fatal("server certificate was not rotated")
+	}
+	// Новый сертификат подписан тем же CA и валиден для 127.0.0.1.
+	cert, err := x509.ParseCertificate(after)
+	if err != nil {
+		t.Fatalf("parse rotated cert: %v", err)
+	}
+	if err := crypto.VerifyCertificate(cert, caCert); err != nil {
+		t.Fatalf("rotated cert not signed by CA: %v", err)
+	}
+	if err := cert.VerifyHostname("127.0.0.1"); err != nil {
+		t.Fatalf("rotated cert hostname mismatch: %v", err)
+	}
+}
+
+// TestRotateWithoutCertPushReloadsCA проверяет, что Rotate без cert_push
+// перечитывает CA в аутентификаторе (ReloadCA): после смены ca.crt на
+// диске сервер начинает принимать клиентские сертификаты нового CA.
+func TestRotateWithoutCertPushReloadsCA(t *testing.T) {
+	dir := t.TempDir()
+	caFile, _, _, srvCert, srvKey := genServerPKI(t, dir, "VPN Test CA v1")
+
+	srvTLS, store, err := vtls.NewServerConfig(srvCert, srvKey, caFile, "")
+	if err != nil {
+		t.Fatalf("server TLS config: %v", err)
+	}
+
+	srv, authenticator := newTestServer(t, &config.ServerConfig{CAFile: caFile}, srvTLS, store)
+
+	// Клиентский сертификат от нового CA (v2).
+	caV2, caKeyV2, err := crypto.GenerateCA("VPN Test CA v2")
+	if err != nil {
+		t.Fatalf("generate CA v2: %v", err)
+	}
+	cli2, err := crypto.GenerateClientCert(caV2, caKeyV2, "bob")
+	if err != nil {
+		t.Fatalf("generate client cert v2: %v", err)
+	}
+	cli2Leaf, err := x509.ParseCertificate(cli2.Certificate[0])
+	if err != nil {
+		t.Fatalf("parse client cert v2: %v", err)
+	}
+
+	// До ротации сертификат нового CA не принимается.
+	if _, err := authenticator.Authenticate(cli2Leaf); err == nil {
+		t.Fatal("cert from new CA accepted before rotation")
+	}
+
+	// Ротация CA на диске: ca.crt → v2, server.crt перевыпускаем от v2.
+	writePEMFile(t, caFile, "CERTIFICATE", caV2.Raw)
+	rotateServerCert(t, caV2, caKeyV2, srvCert, srvKey)
+
+	if err := srv.Rotate(); err != nil {
+		t.Fatalf("Rotate without cert_push: %v", err)
+	}
+
+	// Аутентификатор перечитал новый CA.
+	if !authenticator.CA().Equal(caV2) {
+		t.Fatal("authenticator CA was not reloaded")
+	}
+	// Клиентский сертификат нового CA теперь принимается.
+	user, err := authenticator.Authenticate(cli2Leaf)
+	if err != nil {
+		t.Fatalf("cert from new CA rejected after rotation: %v", err)
+	}
+	authenticator.Release(user)
+}
+
+// TestPushCertsRequiresCertPush проверяет, что PushCerts (рассылка
+// клиентских листовых) требует cert_push и ca_key_file, а Rotate —
+// нет.
+func TestPushCertsRequiresCertPush(t *testing.T) {
+	dir := t.TempDir()
+	caFile, _, _, srvCert, srvKey := genServerPKI(t, dir, "VPN Test CA")
+
+	srvTLS, store, err := vtls.NewServerConfig(srvCert, srvKey, caFile, "")
+	if err != nil {
+		t.Fatalf("server TLS config: %v", err)
+	}
+
+	srv, _ := newTestServer(t, &config.ServerConfig{CAFile: caFile}, srvTLS, store)
+
+	if err := srv.PushCerts(); err == nil {
+		t.Fatal("PushCerts without cert_push should fail")
+	}
+	// Rotate работает и без cert_push.
+	if err := srv.Rotate(); err != nil {
+		t.Fatalf("Rotate without cert_push: %v", err)
+	}
+}
+
+// TestRotateWithoutStore проверяет ошибки при отсутствии хранилища.
+func TestRotateWithoutStore(t *testing.T) {
+	dir := t.TempDir()
+	caFile, _, _, srvCert, srvKey := genServerPKI(t, dir, "VPN Test CA")
+
+	srvTLS, _, err := vtls.NewServerConfig(srvCert, srvKey, caFile, "")
+	if err != nil {
+		t.Fatalf("server TLS config: %v", err)
+	}
+
+	// Сервер без SetCertStore.
+	srv, _ := newTestServer(t, &config.ServerConfig{CAFile: caFile}, srvTLS, nil)
+
+	if err := srv.ReloadCerts(); err == nil {
+		t.Fatal("ReloadCerts without store should fail")
+	}
+	if err := srv.Rotate(); err == nil {
+		t.Fatal("Rotate without store should fail")
+	}
+}
+
+// TestWatchCertsWithoutCertPush проверяет, что автоматическая ротация
+// (watchCerts) запускается даже без cert_push/ca_key_file и подхватывает
+// смену server.crt на диске.
+func TestWatchCertsWithoutCertPush(t *testing.T) {
+	dir := t.TempDir()
+	caFile, caCert, caKey, srvCert, srvKey := genServerPKI(t, dir, "VPN Test CA")
+
+	srvTLS, store, err := vtls.NewServerConfig(srvCert, srvKey, caFile, "")
+	if err != nil {
+		t.Fatalf("server TLS config: %v", err)
+	}
+
+	// НЕТ CertPush и CAKeyFile — watcher должен работать и так.
+	srv, _ := newTestServer(t, &config.ServerConfig{
+		CAFile:            caFile,
+		CertWatchInterval: 20 * time.Millisecond,
+	}, srvTLS, store)
+
+	if err := srv.Start(); err != nil {
+		t.Fatalf("start server: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	before := storeLeafDER(t, store)
+	rotateServerCert(t, caCert, caKey, srvCert, srvKey)
+
+	// Ждём, пока watcher перечитает серверный сертификат.
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		after := storeLeafDER(t, store)
+		if !bytes.Equal(before, after) {
+			return // ротация произошла автоматически
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	t.Fatal("watchCerts did not rotate server certificate without cert_push")
+}

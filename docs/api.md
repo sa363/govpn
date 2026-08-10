@@ -291,13 +291,21 @@ func (s *Server) Addr() net.Addr // адрес listener (полезен при L
 
 // Ротация сертификатов.
 func (s *Server) SetCertStore(store *vtls.CertStore) // до Start()
+func (s *Server) ReloadCerts() error // перечитать server.crt/ca.crt/CRL (store + auth), без рассылки
+func (s *Server) Rotate() error      // ReloadCerts + (при cert_push) рассылка листов клиентам
 func (s *Server) PushCerts() error // перечитать CA, выпустить листы и разослать MsgCertUpdate + MsgReconnect
 ```
 
-`PushCerts` требует `cfg.CAKeyFile != ""` и `cfg.CertPush`. Автоматическая
-ротация — через `watchCerts` (запускается в `Start`, если
-`cfg.CertWatchInterval > 0`); ручная — `PushCerts()` или `SIGUSR1`
-(в `cmd/server`).
+- `ReloadCerts` — ротация **серверного** сертификата/CA: работает без
+  `cert_push` и `ca_key_file` (достаточно `SetCertStore`).
+- `Rotate` — единая точка входа ротации: всегда `ReloadCerts`, и если
+  `cfg.CertPush` + `cfg.CAKeyFile` — дополнительно рассылает клиентам
+  листовые (`PushCerts` без требования к конфигу).
+- `PushCerts` требует `cfg.CAKeyFile != ""` и `cfg.CertPush`.
+- Автоматическая ротация — через `watchCerts` (запускается в `Start`,
+  если `cfg.CertWatchInterval > 0` и установлен store; работает без
+  `cert_push`); ручная — `ReloadCerts()`/`Rotate()` или `SIGUSR1`
+  (в `cmd/server`).
 
 ## Пакет `internal/client`
 

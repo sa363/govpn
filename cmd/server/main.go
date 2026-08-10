@@ -147,16 +147,19 @@ func runServer(ctx context.Context, cfg *config.Config, log *slog.Logger) error 
 		"subnet", subnet.String(),
 		"gateway", gateway.String())
 
-	// Ручная ротация сертификатов по SIGUSR1 (полезно после обновления
+	// Ротация сертификатов по SIGUSR1 (полезно после обновления
 	// ca.crt/server.crt на диске, когда cert_watch_interval выключен).
+	// Всегда перечитывает серверный сертификат/CA/CRL; при включённом
+	// cert_push дополнительно рассылает клиентам новые листовые
+	// сертификаты (см. Server.Rotate).
 	usr1 := make(chan os.Signal, 1)
 	signal.Notify(usr1, syscall.SIGUSR1)
 	defer signal.Stop(usr1)
 	go func() {
 		for range usr1 {
-			log.Info("SIGUSR1 received, pushing certificates")
-			if err := srv.PushCerts(); err != nil {
-				log.Error("cert push failed", "error", err)
+			log.Info("SIGUSR1 received, rotating certificates")
+			if err := srv.Rotate(); err != nil {
+				log.Error("cert rotation failed", "error", err)
 			}
 		}
 	}()

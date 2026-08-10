@@ -35,12 +35,45 @@ func (s *Server) SetCertStore(store *vtls.CertStore) {
 // переподключения (даёт клиентам время применить обновление).
 const defaultReconnectDelay = 2 * time.Second
 
+// ReloadCerts перечитывает серверный сертификат, CA и CRL с диска
+// (CertStore) и обновляет аутентификатор (ReloadCA). Не требует
+// cert_push и ca_key_file: это путь ротации серверного сертификата
+// и/или CA без рассылки клиентских листовых.
+func (s *Server) ReloadCerts() error {
+	if s.store == nil {
+		return errors.New("server: cert store is not set (SetCertStore)")
+	}
+	if _, err := s.store.RefreshIfChanged(); err != nil {
+		return fmt.Errorf("server: reload cert store: %w", err)
+	}
+	// Аутентификатор перечитывает CA и CRL: после ротации CA новые
+	// клиентские сертификаты будут приниматься.
+	if r, ok := s.auth.(certReloader); ok {
+		if err := r.ReloadCA(); err != nil {
+			return fmt.Errorf("server: reload auth CA: %w", err)
+		}
+	}
+	return nil
+}
+
+// Rotate — единая точка входа ротации сертификатов (SIGUSR1, watchCerts).
+// Всегда перечитывает серверный сертификат/CA/CRL; при включённом
+// cert_push (и заданном ca_key_file) дополнительно выпускает и
+// рассылает клиентам новые листовые сертификаты.
+func (s *Server) Rotate() error {
+	if err := s.ReloadCerts(); err != nil {
+		return err
+	}
+	if s.cfg.CertPush && s.cfg.CAKeyFile != "" {
+		return s.pushLeafCerts()
+	}
+	return nil
+}
+
 // PushCerts выпускает новые листовые сертификаты для всех подключённых
 // клиентов от текущего CA и рассылает их по управляющим кадрам,
-// после чего просит клиентов переподключиться.
-//
-// Предполагается, что перед вызовом обновлены ca.crt/ca.key (и при
-// ротации CA — server.crt/server.key, перечитанные через store).
+// после чего просит клиентов переподключиться. Требует cert_push и
+// ca_key_file. Перед рассылкой перечитывает серверный сертификат/CA.
 func (s *Server) PushCerts() error {
 	if s.store == nil {
 		return errors.New("server: cert store is not set (SetCertStore)")
@@ -52,20 +85,18 @@ func (s *Server) PushCerts() error {
 		return errors.New("server: ca_key_file is required for cert push")
 	}
 
-	// 1. Перечитываем собственный сертификат и CA с диска.
-	if _, err := s.store.RefreshIfChanged(); err != nil {
-		return fmt.Errorf("server: reload cert store: %w", err)
+	// Перечитываем собственный сертификат, CA и CRL с диска.
+	if err := s.ReloadCerts(); err != nil {
+		return err
 	}
+	return s.pushLeafCerts()
+}
 
-	// 2. Аутентификатор перечитывает CA и CRL: после ротации CA
-	// новые клиентские сертификаты будут приниматься.
-	if r, ok := s.auth.(certReloader); ok {
-		if err := r.ReloadCA(); err != nil {
-			return fmt.Errorf("server: reload auth CA: %w", err)
-		}
-	}
-
-	// 3. Читаем CA и ключ для выпуска листовых сертификатов.
+// pushLeafCerts выпускает и рассылает клиентские листовые сертификаты
+// подключённым клиентам от текущего CA. Предполагается, что store уже
+// перечитан (см. ReloadCerts/Rotate/PushCerts).
+func (s *Server) pushLeafCerts() error {
+	// 1. Читаем CA и ключ для выпуска листовых сертификатов.
 	caCert, caKey, err := loadCAKey(s.cfg.CAFile, s.cfg.CAKeyFile)
 	if err != nil {
 		return err
@@ -76,7 +107,7 @@ func (s *Server) PushCerts() error {
 		validity = crypto.DefaultLeafValidity
 	}
 
-	// 4. Снимаем снимок клиентов под мьютексом, рассылаем вне его.
+	// 2. Снимаем снимок клиентов под мьютексом, рассылаем вне его.
 	s.mu.Lock()
 	clients := make([]*clientConn, 0, len(s.clients))
 	for _, c := range s.clients {
@@ -126,8 +157,8 @@ func (s *Server) PushCerts() error {
 		"pushed", pushed,
 		"total", len(clients))
 
-	// 5. Через паузу просим клиентов переподключиться. Запускаем в
-	// отдельной горутине, чтобы PushCerts не блокировал вызов.
+	// 3. Через паузу просим клиентов переподключиться. Запускаем в
+	// отдельной горутине, чтобы pushLeafCerts не блокировал вызов.
 	if pushed > 0 {
 		go s.scheduleReconnect(clients)
 	}
@@ -173,9 +204,9 @@ func (s *Server) watchCerts() {
 				continue
 			}
 			if changed {
-				s.log.Info("certificate files changed, pushing to clients")
-				if err := s.PushCerts(); err != nil {
-					s.log.Warn("auto cert push failed", "error", err)
+				s.log.Info("certificate files changed, rotating certificates")
+				if err := s.Rotate(); err != nil {
+					s.log.Warn("auto cert rotation failed", "error", err)
 				}
 			}
 		}

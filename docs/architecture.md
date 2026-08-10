@@ -179,15 +179,20 @@ Frame-формат (см. `Frame`, `Header`):
    применять новый комплект (`ApplyBundle`: temp-файл → fsync → rename,
    ключ — 0600). `GetConfigForClient`/`VerifyPeerCertificate` читают
    CA из хранилища, поэтому после смены `ca.crt` обе стороны доверяют
-   новому CA на следующем handshake.
-2. Сервер: `watchCerts` (по `cert_watch_interval`) или ручной вызов
-   `PushCerts()`/`SIGUSR1` → перечитывает store и `auth.ReloadCA()`,
-   выпускает каждому подключённому клиенту новый листовой сертификат
-   от текущего CA и рассылает `MsgCertUpdate` (с `iter`).
-3. Клиент: `onControl` валидирует обновление (подпись листа новым CA,
+   новому CA на следующем handshake. Серверный лист (`server.crt`/
+   `server.key`) перечитывается так же и применяется к следующему
+   handshake через динамический `GetCertificate`.
+2. Ротация **серверного** сертификата/CA (не зависит от `cert_push`):
+   `watchCerts` (по `cert_watch_interval`) или ручной `ReloadCerts()`/
+   `SIGUSR1` → перечитывает store и `auth.ReloadCA()`. Достаточно
+   `SetCertStore`; `ca_key_file`/`cert_push` не требуются.
+3. Ротация клиентских листовых (`cert_push`): `Rotate()`/`PushCerts()`
+   дополнительно выпускает каждому подключённому клиенту новый листовой
+   сертификат от текущего CA и рассылает `MsgCertUpdate` (с `iter`).
+4. Клиент: `onControl` валидирует обновление (подпись листа новым CA,
    срок действия, `iter` против устаревших), применяет через `ApplyBundle`,
    отвечает `MsgCertAck`.
-4. Через `reconnectDelay` (2s) сервер шлёт `MsgReconnect`; клиент
+5. Через `reconnectDelay` (2s) сервер шлёт `MsgReconnect`; клиент
    закрывает соединение и переподключается с новыми сертификатами.
 
 Управляющие кадры идут по тому же установленному mTLS-соединению —
