@@ -24,10 +24,11 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
         unzip vim-common zlib1g-dev \
     && rm -rf /var/lib/apt/lists/*
 
-# SDK отказывается собирать от root — создаём пользователя с uid/gid хоста.
+# SDK отказывается собирать от root — создаём пользователя с uid/gid хоста
+# (-o: в образе уже есть группа/пользователь с GID/UID 1000 — ubuntu).
 ARG UID=1000
 ARG GID=1000
-RUN groupadd -g ${GID} builduser \
+RUN groupadd -o -g ${GID} builduser \
     && useradd -o -u ${UID} -g ${GID} -m builduser
 
 WORKDIR /build
