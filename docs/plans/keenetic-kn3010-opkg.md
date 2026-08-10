@@ -42,17 +42,20 @@ VPN (роутер как VPN-клиент).
 
 ## Фаза 1 — Подготовка окружения и SDK (Docker)
 
+> **Статус: выполнена (2026-08-10)**
+> Сборочное окружение — образ `keenetic-sdk` из `deploy/keenetic/Dockerfile.sdk`
+> (Ubuntu 24.04, uid хоста, apt-слой в кэше). SDK: `git clone --depth 1
+> --branch 4.03` → `./unpack.sh current.bin` — прошивка распознана
+> (`hardware_id: KN-3010`), rootfs распакован. Таргет подтверждён:
+> `target/linux/mt7621/KN-3010/` (`config-4.9`, `ndwrt.config`, `target.mk`).
+
 ```bash
-mkdir -p ~/keenetic && cd ~/keenetic        # сюда положить прошивку current.bin
-docker run -it --rm -v "$PWD":/build ubuntu:24.04 bash
-# внутри контейнера:
-apt update && apt install -y attr bc bsdmainutils build-essential curl file gawk \
-  git gperf jq libhtml-parser-perl libjson-perl libncurses-dev libssl-dev \
-  libxml-libxml-perl lzip protobuf-c-compiler python3 subversion unzip zlib1g-dev
-cd /build
-git clone --depth 1 --branch 4.03 https://github.com/keenetic/keenetic-sdk.git
-cd keenetic-sdk
-./unpack.sh /build/current.bin      # распаковка базовой прошивки (долго)
+docker build -t keenetic-sdk \
+  --build-arg UID=$(id -u) --build-arg GID=$(id -g) \
+  -f deploy/keenetic/Dockerfile.sdk deploy/keenetic
+# сборка прошивки (в фоне, лог в ~/keenetic/build.log):
+docker run -d --name keenetic-build -v ~/keenetic:/build \
+  -w /build/keenetic-sdk keenetic-sdk sh -c "make -j\$(nproc) 2>&1 | tee /build/build.log"
 ```
 
 ## Фаза 2 — Кросс-сборка vpn-client (mipsle)
@@ -72,7 +75,11 @@ cd keenetic-sdk
 
 ## Фаза 3 — Интеграция в прошивку
 
-> **Статус: файлы интеграции созданы (2026-08-10) в `deploy/keenetic/`**
+> **Статус: выполнена (2026-08-10)** — пакет подготовлен и компилируется
+> (`make package/vpn-client/compile` — OK); `DEFAULT_PACKAGES += vpn-client`
+> добавлен в `target/linux/mt7621/KN-3010/target.mk` (механизм включения
+> пакетов в образ в этом SDK — через `Default-Packages` таргета, не через
+> `CONFIG_PACKAGE_*` в `.config`).
 
 Выбран вариант B (пакет) — `package/vpn-client/` в SDK; подготовка дерева
 пакета автоматизирована скриптом `deploy/keenetic/package-vpn-client.sh`
@@ -103,6 +110,10 @@ rootfs KeeneticOS — только чтение, пишется overlay).
    интерфейсов (проверить на практике).
 
 ## Фаза 5 — Сборка прошивки
+
+> **Статус: запущена (2026-08-10, контейнер `keenetic-build`, лог
+> `~/keenetic/build.log`)**. Ожидаемое время — 1.5–3 часа (host-tools →
+> toolchain mipsel-musl → ядро 4.9 → компоненты → образ).
 
 ```bash
 make -j$(nproc)
