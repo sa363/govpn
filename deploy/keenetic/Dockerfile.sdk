@@ -1,0 +1,34 @@
+# Сборочное окружение Keenetic SDK (Ubuntu 24.04).
+#
+# README SDK рассчитан на Debian-based дистрибутивы; образ изолирует сборку
+# от хост-системы (например, Arch Linux) и кэширует слой зависимостей.
+#
+# Сборка образа (uid/gid — текущий пользователь, чтобы файлы SDK не были
+# root-собственностью):
+#   docker build -t keenetic-sdk \
+#     --build-arg UID=$(id -u) --build-arg GID=$(id -g) \
+#     -f deploy/keenetic/Dockerfile.sdk .
+#
+# Запуск сборки прошивки:
+#   docker run --rm -v ~/keenetic:/build -w /build/keenetic-sdk \
+#     keenetic-sdk make -j$(nproc)
+#
+# Зависимости — из README SDK (+ vim-common: unpack.sh требует xxd).
+FROM ubuntu:24.04
+
+ENV DEBIAN_FRONTEND=noninteractive
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        attr bc bsdmainutils build-essential curl file gawk git gperf jq \
+        libhtml-parser-perl libjson-perl libncurses-dev libssl-dev \
+        libxml-libxml-perl lzip protobuf-c-compiler python3 subversion \
+        unzip vim-common zlib1g-dev \
+    && rm -rf /var/lib/apt/lists/*
+
+# SDK отказывается собирать от root — создаём пользователя с uid/gid хоста.
+ARG UID=1000
+ARG GID=1000
+RUN groupadd -g ${GID} builduser \
+    && useradd -o -u ${UID} -g ${GID} -m builduser
+
+WORKDIR /build
+USER builduser

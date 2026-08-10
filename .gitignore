@@ -23,7 +23,7 @@ bin/
 .tasks/
 .tmp/
 .veai/
-plans/
+/plans/
 
 # --- Keenetic KN-3010: локальные артефакты устройства (прошивка, конфиги) ---
 router/
