@@ -4,6 +4,7 @@ GO      ?= go
 BIN_DIR ?= bin
 
 .PHONY: all build build-server build-client build-client-windows build-client-mipsle \
+        build-client-mips \
         build-tray-windows \
         wintun-dll \
         test vet-windows vet fmt check \
@@ -42,6 +43,15 @@ build-client-mipsle:
 	@mkdir -p $(BIN_DIR)
 	GOOS=linux GOARCH=mipsle GOMIPS=softfloat CGO_ENABLED=0 $(GO) build -trimpath \
 		-o $(BIN_DIR)/vpn-client-mipsle ./cmd/client
+
+## Кросс-сборка клиента для OpenWrt на TP-Link TL-MR3020 v1 (AR9331, MIPS 24Kc,
+## big-endian, softfloat; target ath79). -s -w: убрать таблицу символов и DWARF
+## (12MB → 8.2MB; всё ещё много для 4MB flash — см. deploy/openwrt/README.md).
+## Упаковка в .ipk — deploy/openwrt/.
+build-client-mips:
+	@mkdir -p $(BIN_DIR)
+	GOOS=linux GOARCH=mips GOMIPS=softfloat CGO_ENABLED=0 $(GO) build -trimpath \
+		-ldflags="-s -w" -o $(BIN_DIR)/vpn-client-mips ./cmd/client
 
 ## Кросс-сборка tray для Windows (без CGO, GUI-подпросистема).
 ## vpn-tray.exe ожидает vpn-client.exe рядом с собой (см. docs/tray.md).

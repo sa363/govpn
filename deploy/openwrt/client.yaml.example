@@ -1,0 +1,49 @@
+# Шаблон конфига клиента для OpenWrt (TL-MR3020 v1 / ath79).
+# Скопируйте в /etc/vpn/client.yaml и впишите свои значения.
+# Сертификаты кладутся в /etc/vpn/certs/ (см. deploy/openwrt/README.md).
+client:
+  server_addr: "vpn.example.com:8443"
+  # Частичный туннель: надёжность важнее скорости — TCP (TLS 1.3).
+  # QUIC на MIPS 24Kc без аппаратного AES работает, но медленнее.
+  transport: "tcp"
+  cert_file: "/etc/vpn/certs/client.crt"
+  key_file: "/etc/vpn/certs/client.key"
+  ca_file: "/etc/vpn/certs/ca.crt"
+  # local_addr — лишь «запрос»: сервер при подключении назначает клиенту
+  # адрес из пула (network.subnet) и сообщает его (MsgAssignIP); клиент
+  # применяет выданный адрес как фактический адрес интерфейса.
+  local_addr: "10.0.0.2"
+  remote_addr: "10.0.0.1"
+  mtu: 1400
+
+tls:
+  min_version: "1.3"
+  max_version: "1.3"
+
+# Имя TUN-интерфейса не настраивается: ядро само назначает первый
+# свободный tunN (устойчиво к занятым интерфейсам).
+tunnel:
+  mode: "tun"
+  mtu: 1400
+
+network:
+  subnet: "10.0.0.0/24"
+  gateway: "10.0.0.1"
+  dns_servers:
+    - "8.8.8.8"
+    - "8.8.4.4"
+  # Частичный туннель: через VPN идёт только подсеть VPN-интерфейса.
+  # Остальной трафик роутера и LAN — напрямую, default route не меняется.
+  # Полная форма (с шлюзом):
+  # routes:
+  #   - destination: "10.20.0.0/16"
+  #     gateway: "10.0.0.1"
+  # Ключ отсутствует → полный туннель (default route через VPN).
+  # Явный пустой список `routes: []` → никаких маршрутов.
+  routes:
+    - "10.0.0.0/24"
+
+logging:
+  level: "info"
+  format: "text"
+  output: "stderr"

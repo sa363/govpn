@@ -1,0 +1,77 @@
+# HAProxy: L4 (TCP) проброс внешнего трафика на сервис за VPN-туннелем.
+#
+# Схема:
+#   внешний клиент → HAProxy (<внешний_ip>:<порт>) → tun0 (10.0.0.1) →
+#   VPN-туннель → сервис (10.0.0.2 или LAN за роутером-клиентом)
+#
+# Установка: apt install haproxy (Debian/Ubuntu). Файл кладётся в
+# /etc/haproxy/haproxy.cfg. Подробности — README.md в этом каталоге.
+#
+# Проверка конфига: haproxy -c -f /etc/haproxy/haproxy.cfg
+
+global
+	# Логи во /var/log/haproxy.log (см. README: настройка rsyslog).
+	log /dev/log local0 info
+	maxconn 4096
+	user haproxy
+	group haproxy
+
+defaults
+	mode tcp
+	option tcplog
+	log global
+	# Таймауты для L4-проброса (значения подберите под сервис).
+	timeout connect 5s
+	timeout client  1h
+	timeout server  1h
+
+# ---------------------------------------------------------------------------
+# Внешняя точка входа: публичный порт VPN-сервера.
+# Слушать на всех интерфейсах (*) или на конкретном IP:
+#   bind 45.128.232.80:8080
+# ---------------------------------------------------------------------------
+frontend vpn_services
+	bind *:8080
+	default_backend tun_backend
+
+# ---------------------------------------------------------------------------
+# Бэкенд: сервис ЗА туннелем.
+#
+# КЛЮЧЕВОЙ МОМЕНТ: параметр `source 10.0.0.1` — это адрес VPN-сервера в
+# туннеле (network.subnet из конфига vpn-server). Без него HAProxy выберет
+# source-адрес по default route, пакеты уйдут мимо tun0 в интернет и ответы
+# не вернутся. source-адрес 10.0.0.1 также проходит анти-спуфинг vpn-client
+# (sendLoop/receiveLoop пропускают пакеты только с выданных адресов).
+#
+# Адрес сервиса зависит от того, где он живёт:
+#   - прямо на vpn-client (на роутере): 10.0.0.2:<порт>
+#   - в LAN за роутером-клиентом (например 192.168.1.100:<порт>):
+#     потребуется DNAT на роутере — см. README, раздел «Сервис в LAN клиента».
+# ---------------------------------------------------------------------------
+backend tun_backend
+	# server <имя> <адрес>:<порт> source 10.0.0.1
+	server svc-tunnel 10.0.0.2:8080 source 10.0.0.1 check
+
+# ---------------------------------------------------------------------------
+# Типовые дополнения (раскомментируйте при необходимости)
+# ---------------------------------------------------------------------------
+
+# 1) Несколько сервисов — несколько frontend/backend пар:
+# frontend vpn_ssh
+# 	bind *:2222
+# 	default_backend ssh_backend
+# backend ssh_backend
+# 	server svc-ssh 10.0.0.2:22 source 10.0.0.1 check
+
+# 2) Ограничение доступа (allowlist внешних клиентов):
+# frontend vpn_services
+# 	bind *:8080
+# 	acl trusted src 203.0.113.0/24
+# 	tcp-request connection reject if !trusted
+# 	default_backend tun_backend
+
+# 3) Включить keepalive-настройки ядра для длинных соединений:
+#	(в /etc/sysctl.conf на VPN-сервере)
+# 	net.ipv4.tcp_keepalive_time = 60
+# 	net.ipv4.tcp_keepalive_intvl = 10
+# 	net.ipv4.tcp_keepalive_probes = 6
