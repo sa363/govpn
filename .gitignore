@@ -17,6 +17,7 @@ bin/
 /scripts/genserver/genserver
 /scripts/genclient/genclient
 /scripts/revoke/revoke
+deploy/openwrt/out/
 
 # --- Рабочие каталоги агента (локальные артефакты) ---
 .opencode/
