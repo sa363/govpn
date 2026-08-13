@@ -28,6 +28,11 @@ bin/
 # --- Keenetic KN-3010: локальные артефакты устройства (прошивка, конфиги) ---
 router/
 
+# --- Реальные конфиги (в git — только *.example шаблоны) ---
+configs/client.yaml
+configs/server.yaml
+deploy/keenetic/client.yaml
+
 # --- IDE ---
 .idea/
 *.iml

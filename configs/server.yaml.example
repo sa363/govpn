@@ -1,5 +1,7 @@
+# Шаблон конфига сервера. Реальные конфиги в git не хранятся:
+# скопируйте этот файл в server.yaml и впишите свои значения.
 server:
-  listen_addr: ":443"
+  listen_addr: ":8443"
   # Транспорт: "tcp" (TLS), "quic" (UDP), "dual" (TCP+UDP на одном порту).
   # Пустое значение = "dual". UDP используется клиентами с transport: quic/auto.
   transport: "dual"
@@ -16,8 +18,9 @@ tls:
   max_version: "1.3"
   client_auth: "require_and_verify"
 
+# Имя TUN-интерфейса не настраивается: ядро само назначает первый
+# свободный tunN (устойчиво к занятым интерфейсам).
 tunnel:
-  device_name: "vpn0"
   mode: "tun"
   mtu: 1400
 
