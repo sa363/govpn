@@ -13,12 +13,15 @@
 #   docker run --rm -v ~/keenetic:/build -w /build/keenetic-sdk \
 #     keenetic-sdk make -j$(nproc)
 #
-# Зависимости — из README SDK (+ vim-common: unpack.sh требует xxd).
+# Зависимости — из README SDK (+ vim-common: unpack.sh требует xxd;
+# ca-certificates: SDK клонирует репозитории через git https — без CA
+# тулчейна git падает с "server certificate verification failed").
 FROM ubuntu:24.04
 
 ENV DEBIAN_FRONTEND=noninteractive
 RUN apt-get update && apt-get install -y --no-install-recommends \
-        attr bc bsdmainutils build-essential curl file gawk git gperf jq \
+        attr bc bsdmainutils build-essential ca-certificates curl file gawk \
+        git gperf jq \
         libhtml-parser-perl libjson-perl libncurses-dev libssl-dev \
         libxml-libxml-perl lzip protobuf-c-compiler python3 subversion \
         unzip vim-common zlib1g-dev \
