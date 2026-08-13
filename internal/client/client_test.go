@@ -35,7 +35,7 @@ func TestOptionsFromConfigRoutesNil(t *testing.T) {
 		t.Fatalf("OptionsFromConfig: %v", err)
 	}
 	want := []tunnel.Route{
-		{Destination: "0.0.0.0/0", Gateway: "10.0.0.1", Interface: "tun0"},
+		{Destination: "0.0.0.0/0", Gateway: "10.0.0.1"},
 	}
 	if !reflect.DeepEqual(opts.Routes, want) {
 		t.Fatalf("routes = %+v, want %+v", opts.Routes, want)
@@ -56,7 +56,7 @@ func TestOptionsFromConfigRoutesEmpty(t *testing.T) {
 }
 
 // TestOptionsFromConfigRoutesShorthand: строковая форма → прямой маршрут
-// через туннель (gateway пустой, interface задан).
+// через туннель (gateway пустой).
 func TestOptionsFromConfigRoutesShorthand(t *testing.T) {
 	cfg := minimalClientConfig()
 	cfg.Network.Routes = []config.Route{
@@ -67,7 +67,7 @@ func TestOptionsFromConfigRoutesShorthand(t *testing.T) {
 		t.Fatalf("OptionsFromConfig: %v", err)
 	}
 	want := []tunnel.Route{
-		{Destination: "10.20.0.0/16", Gateway: "", Interface: "tun0"},
+		{Destination: "10.20.0.0/16", Gateway: ""},
 	}
 	if !reflect.DeepEqual(opts.Routes, want) {
 		t.Fatalf("routes = %+v, want %+v", opts.Routes, want)
@@ -85,7 +85,7 @@ func TestOptionsFromConfigRoutesGateway(t *testing.T) {
 		t.Fatalf("OptionsFromConfig: %v", err)
 	}
 	want := []tunnel.Route{
-		{Destination: "10.20.0.0/16", Gateway: "10.0.0.1", Interface: "tun0"},
+		{Destination: "10.20.0.0/16", Gateway: "10.0.0.1"},
 	}
 	if !reflect.DeepEqual(opts.Routes, want) {
 		t.Fatalf("routes = %+v, want %+v", opts.Routes, want)

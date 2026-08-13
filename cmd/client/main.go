@@ -56,7 +56,6 @@ func main() {
 
 	log.Info("starting SSL VPN client",
 		"server_addr", cfg.Client.ServerAddr,
-		"tun_device", cfg.Client.TUNDevice,
 		"ipc", ipcEnabled,
 	)
 
@@ -108,7 +107,6 @@ func runClient(ctx context.Context, cfg *config.Config, log *slog.Logger, ipcEna
 
 	log.Info("SSL VPN client starting",
 		"server", opts.ServerAddr,
-		"tun", opts.TUNDevice,
 		"local", opts.LocalAddr,
 		"remote", opts.RemoteAddr)
 

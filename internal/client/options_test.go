@@ -14,7 +14,6 @@ func TestOptionsFromConfigDefaultRoute(t *testing.T) {
 			CertFile:   "certs/client.crt",
 			KeyFile:    "certs/client.key",
 			CAFile:     "certs/ca.crt",
-			TUNDevice:  "tun0",
 			LocalAddr:  "10.0.0.2",
 			RemoteAddr: "10.0.0.1",
 			MTU:        1400,
@@ -133,10 +132,8 @@ func TestOptionsFromConfigDefaults(t *testing.T) {
 		t.Fatalf("OptionsFromConfig: unexpected error: %v", err)
 	}
 
-	// Дефолты: tun0, MTU 1400, remote = gateway.
-	if opts.TUNDevice != "tun0" {
-		t.Errorf("TUNDevice = %q, want tun0", opts.TUNDevice)
-	}
+	// Дефолты: MTU 1400, remote = gateway. Имя TUN-интерфейса не
+	// настраивается — его назначает ядро (см. tunnel.NewTUN).
 	if opts.MTU != 1400 {
 		t.Errorf("MTU = %d, want 1400", opts.MTU)
 	}

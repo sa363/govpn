@@ -37,33 +37,31 @@ type TUN struct {
 	writeMu sync.Mutex // serializes writes
 }
 
-// NewTUN создаёт Wintun-адаптер с заданным именем и MTU.
-// Если адаптер с таким именем уже существует (после аварийного
-// завершения), он переиспользуется. Имя ограничено AdapterNameMax-1.
-func NewTUN(name string, mtu int) (*TUN, error) {
-	if name == "" {
-		return nil, fmt.Errorf("%w: name cannot be empty", ErrTUNInvalidName)
-	}
-	if len(name) >= wintun.AdapterNameMax {
-		return nil, fmt.Errorf("%w: name %q exceeds maximum length %d", ErrTUNInvalidName, name, wintun.AdapterNameMax-1)
-	}
+// tunAdapterName — имя Wintun-адаптера. Wintun допускает несколько
+// адаптеров с одинаковым именем (адаптеры различаются GUID), поэтому
+// коллизии имён невозможны и имя фиксировано, а не настраивается.
+const tunAdapterName = "vpn"
+
+// NewTUN создаёт Wintun-адаптер с фиксированным именем и MTU.
+// Если адаптер остался после аварийного завершения, он переиспользуется.
+func NewTUN(mtu int) (*TUN, error) {
 	if mtu <= 0 {
 		return nil, fmt.Errorf("%w: MTU must be positive, got %d", ErrTUNInvalidMTU, mtu)
 	}
 
-	adapter, err := wintun.CreateAdapter(name, "Wintun", nil)
+	adapter, err := wintun.CreateAdapter(tunAdapterName, "Wintun", nil)
 	if err != nil {
-		return nil, &ErrTUNCreateFailed{Name: name, Err: err}
+		return nil, &ErrTUNCreateFailed{Name: tunAdapterName, Err: err}
 	}
 
 	session, err := adapter.StartSession(wintunRingCapacity)
 	if err != nil {
 		_ = adapter.Close()
-		return nil, &ErrTUNCreateFailed{Name: name, Err: fmt.Errorf("start session: %w", err)}
+		return nil, &ErrTUNCreateFailed{Name: tunAdapterName, Err: fmt.Errorf("start session: %w", err)}
 	}
 
 	return &TUN{
-		name:    name,
+		name:    tunAdapterName,
 		mtu:     mtu,
 		adapter: adapter,
 		session: session,

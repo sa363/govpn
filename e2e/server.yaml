@@ -17,7 +17,6 @@ tls:
   client_auth: "require_and_verify"
 
 tunnel:
-  device_name: "vpn0"
   mode: "tun"
   mtu: 1400
 

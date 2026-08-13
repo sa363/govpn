@@ -80,15 +80,16 @@ func runServer(ctx context.Context, cfg *config.Config, log *slog.Logger) error 
 		return err
 	}
 
-	devName, mtu := tunSettings(cfg)
+	mtu := tunSettings(cfg)
 
-	tunDev, err := tunnel.NewTUN(devName, mtu)
+	tunDev, err := tunnel.NewTUN(mtu)
 	if err != nil {
 		return fmt.Errorf("create TUN device: %w", err)
 	}
 
-	// Настройка интерфейса: адрес шлюза + MTU.
-	if err := tunnel.ConfigureInterface(devName, &tunnel.InterfaceConfig{
+	// Настройка интерфейса: адрес шлюза + MTU. Имя интерфейса выбирает
+	// ядро (первый свободный tunN) — берём фактическое из устройства.
+	if err := tunnel.ConfigureInterface(tunDev.Name(), &tunnel.InterfaceConfig{
 		Address: (&net.IPNet{IP: gateway, Mask: subnet.Mask}).String(),
 		MTU:     mtu,
 	}); err != nil {
@@ -143,7 +144,7 @@ func runServer(ctx context.Context, cfg *config.Config, log *slog.Logger) error 
 	}
 
 	log.Info("SSL VPN server started",
-		"tun", devName,
+		"tun", tunDev.Name(),
 		"subnet", subnet.String(),
 		"gateway", gateway.String())
 
@@ -192,19 +193,15 @@ func parseNetwork(nc *config.NetworkConfig) (*net.IPNet, net.IP, error) {
 	return subnet, gateway, nil
 }
 
-// tunSettings возвращает имя устройства и MTU с приоритетом tunnel-секции.
-func tunSettings(cfg *config.Config) (string, int) {
-	name := "vpn0"
+// tunSettings возвращает MTU с приоритетом tunnel-секции.
+func tunSettings(cfg *config.Config) int {
 	mtu := 1400
 
-	if cfg.Tunnel != nil && cfg.Tunnel.DeviceName != "" {
-		name = cfg.Tunnel.DeviceName
-	}
 	if cfg.Tunnel != nil && cfg.Tunnel.MTU > 0 {
 		mtu = cfg.Tunnel.MTU
 	} else if cfg.Server != nil && cfg.Server.MTU > 0 {
 		mtu = cfg.Server.MTU
 	}
 
-	return name, mtu
+	return mtu
 }

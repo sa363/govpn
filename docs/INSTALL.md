@@ -179,7 +179,6 @@ tls:
   client_auth: "require_and_verify"  # mTLS
 
 tunnel:
-  device_name: "vpn0"
   mode: "tun"
   mtu: 1400
 
@@ -232,7 +231,6 @@ client:
   cert_file: "/etc/vpn/certs/alice.crt"
   key_file: "/etc/vpn/certs/alice.key"
   ca_file: "/etc/vpn/certs/ca.crt"
-  tun_device: "tun0"
   local_addr: "10.0.0.2"      # адрес TUN клиента (обычно не критичен —
                               # сервер всё равно выдаёт свой из пула)
   remote_addr: "10.0.0.1"     # шлюз (адрес TUN сервера)
@@ -243,7 +241,6 @@ tls:
   max_version: "1.3"
 
 tunnel:
-  device_name: "tun0"
   mode: "tun"
   mtu: 1400
 
@@ -655,8 +652,9 @@ vpn-client.exe
 
 #### Что происходит при запуске
 
-1. Создаётся Wintun-адаптер с именем `tunnel.device_name` (по умолчанию
-   `tun0`); при повторном запуске существующий адаптер переиспользуется.
+1. Создаётся Wintun-адаптер (фиксированное имя `vpn`; Wintun допускает
+   несколько адаптеров с одним именем — коллизий нет); при повторном
+   запуске существующий адаптер переиспользуется.
 2. Через `netsh` назначаются адрес `client.local_addr`, MTU и метрика
    интерфейса (5) — туннельные маршруты получают приоритет над маршрутом
    по умолчанию физического адаптера.

@@ -59,7 +59,6 @@ type ClientConfig struct {
 	CertFile   string `yaml:"cert_file"`
 	KeyFile    string `yaml:"key_file"`
 	CAFile     string `yaml:"ca_file"`
-	TUNDevice  string `yaml:"tun_device,omitempty"`
 	LocalAddr  string `yaml:"local_addr,omitempty"`
 	RemoteAddr string `yaml:"remote_addr,omitempty"`
 	MTU        int    `yaml:"mtu,omitempty"`
@@ -78,7 +77,6 @@ type TLSConfig struct {
 
 // TunnelConfig holds TUN/TAP interface settings.
 type TunnelConfig struct {
-	DeviceName string `yaml:"device_name,omitempty"`
 	Mode       string `yaml:"mode,omitempty"`
 	MTU        int    `yaml:"mtu,omitempty"`
 	UpScript   string `yaml:"up_script,omitempty"`

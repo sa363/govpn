@@ -99,8 +99,8 @@ Reset + питание → утилита Keenetic Recovery → выбрать
 ```bash
 ssh root@<роутер>
 logread | grep vpn-client      # старт туннеля
-ip a show tun0                 # интерфейс с адресом из пула VPN
-ip route                       # default через tun0 + host-маршрут к серверу
+ip a | grep tun                # интерфейс (имя назначает ядро: tun0, tun1, ...)
+ip route                       # маршрут в VPN-подсеть через туннель
 # с устройства в LAN:
 curl ifconfig.me               # внешний IP = IP VPN-сервера
 # перезагрузка роутера → туннель поднимается автоматически (rc.common)

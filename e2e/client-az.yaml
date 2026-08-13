@@ -16,7 +16,6 @@ tls:
   max_version: "1.3"
 
 tunnel:
-  device_name: "vpnclient0"
   mode: "tun"
   mtu: 1400
 

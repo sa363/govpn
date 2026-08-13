@@ -19,15 +19,16 @@ STOP=10
 USE_PROCD=1
 
 setup_nat() {
-	# Почему tun0, а не имя устройства из конфига: клиент может получить
-	# адрес от сервера и пересоздать интерфейс — tun0 фиксирован в шаблоне
-	# конфига (client.yaml). Правило идемпотентно (-C не меняет состояние).
-	iptables -t nat -C POSTROUTING -o tun0 -s "$VPN_NAT_SUBNET" -j MASQUERADE 2>/dev/null || \
-		iptables -t nat -A POSTROUTING -o tun0 -s "$VPN_NAT_SUBNET" -j MASQUERADE
+	# Имя TUN-интерфейса выбирает ядро (первый свободный tunN; настройка
+	# имени убрана из client.yaml — устойчиво к занятым интерфейсам),
+	# поэтому NAT-правило матчит любой TUN-интерфейс через wildcard `tun+`.
+	# Правило идемпотентно (-C не меняет состояние).
+	iptables -t nat -C POSTROUTING -o tun+ -s "$VPN_NAT_SUBNET" -j MASQUERADE 2>/dev/null || \
+		iptables -t nat -A POSTROUTING -o tun+ -s "$VPN_NAT_SUBNET" -j MASQUERADE
 }
 
 teardown_nat() {
-	iptables -t nat -D POSTROUTING -o tun0 -s "$VPN_NAT_SUBNET" -j MASQUERADE 2>/dev/null || true
+	iptables -t nat -D POSTROUTING -o tun+ -s "$VPN_NAT_SUBNET" -j MASQUERADE 2>/dev/null || true
 }
 
 start_service() {

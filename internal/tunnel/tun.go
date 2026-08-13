@@ -41,16 +41,14 @@ type TUN struct {
 	writeMu sync.Mutex // serializes writes
 }
 
-// NewTUN creates a new TUN interface with the given name and MTU.
-// The name must be a valid interface name (max 15 characters).
-// If the device already exists, it will be reused.
-func NewTUN(name string, mtu int) (*TUN, error) {
-	if name == "" {
-		return nil, fmt.Errorf("%w: name cannot be empty", ErrTUNInvalidName)
-	}
-	if len(name) >= ifrNameSize {
-		return nil, fmt.Errorf("%w: name %q exceeds maximum length %d", ErrTUNInvalidName, name, ifrNameSize-1)
-	}
+// NewTUN creates a new TUN interface with the given MTU. The interface name
+// is chosen by the kernel (first free tunN: tun0, tun1, ...) — the name is
+// not configured upfront. This removes collisions with busy interface names
+// (another VPN client, leftover processes): the kernel atomically assigns
+// the first free tunN, no busy-name fallback logic is needed. The actual
+// name is available via TUN.Name() and is used by all configuration
+// operations (address, MTU, routes).
+func NewTUN(mtu int) (*TUN, error) {
 	if mtu <= 0 {
 		return nil, fmt.Errorf("%w: MTU must be positive, got %d", ErrTUNInvalidMTU, mtu)
 	}
@@ -59,13 +57,12 @@ func NewTUN(name string, mtu int) (*TUN, error) {
 	// Read, заблокированный в ожидании пакета (см. Read/Write и pollTimeoutMs).
 	fd, err := unix.Open(tunDevicePath, unix.O_RDWR|unix.O_NONBLOCK, 0)
 	if err != nil {
-		return nil, &ErrTUNCreateFailed{Name: name, Err: err}
+		return nil, &ErrTUNCreateFailed{Name: "", Err: err}
 	}
 
 	tun := &TUN{
-		name: name,
-		mtu:  mtu,
-		fd:   fd,
+		mtu: mtu,
+		fd:  fd,
 	}
 
 	if err := tun.setInterfaceFlags(); err != nil {
@@ -77,14 +74,20 @@ func NewTUN(name string, mtu int) (*TUN, error) {
 }
 
 // setInterfaceFlags configures the TUN interface with IFF_TUN | IFF_NO_PI flags.
+// The request name is left empty: the kernel assigns the first free tunN and
+// writes the actual name back into req.Name.
 func (t *TUN) setInterfaceFlags() error {
 	var req ifreq
-	copy(req.Name[:], t.name)
 	req.Flags = unix.IFF_TUN | unix.IFF_NO_PI
 
 	_, _, errno := unix.Syscall(unix.SYS_IOCTL, uintptr(t.fd), unix.TUNSETIFF, uintptr(unsafe.Pointer(&req)))
 	if errno != 0 {
 		return &ErrTUNCreateFailed{Name: t.name, Err: errno}
+	}
+
+	// Фактическое имя интерфейса, назначенное ядром (tun0, tun1, ...).
+	if n := cstrlen(req.Name[:]); n > 0 {
+		t.name = string(req.Name[:n])
 	}
 
 	// Disable checksum offload
@@ -93,6 +96,16 @@ func (t *TUN) setInterfaceFlags() error {
 	}
 
 	return nil
+}
+
+// cstrlen возвращает длину NUL-терминированной строки (C-строки).
+func cstrlen(b []byte) int {
+	for i, c := range b {
+		if c == 0 {
+			return i
+		}
+	}
+	return len(b)
 }
 
 // setNoChecksum disables checksum offload on the TUN device.

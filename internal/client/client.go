@@ -39,8 +39,6 @@ var packetPool = sync.Pool{
 type Options struct {
 	// ServerAddr — адрес сервера вида "host:port".
 	ServerAddr string
-	// TUNDevice — имя TUN-интерфейса.
-	TUNDevice string
 	// MTU — максимальный размер кадра.
 	MTU int
 	// LocalAddr — локальный адрес с маской, например "10.0.0.2/24".
@@ -203,11 +201,6 @@ func OptionsFromConfig(cfg *config.Config) (Options, error) {
 		return opts, errors.New("server_addr is required")
 	}
 
-	opts.TUNDevice = cfg.Client.TUNDevice
-	if opts.TUNDevice == "" {
-		opts.TUNDevice = "tun0"
-	}
-
 	opts.MTU = cfg.Client.MTU
 	if opts.MTU <= 0 {
 		opts.MTU = 1400
@@ -241,7 +234,7 @@ func OptionsFromConfig(cfg *config.Config) (Options, error) {
 	// (полезно, когда маршрутизацией занимается внешний инструмент).
 	if cfg.Network.Routes == nil {
 		opts.Routes = []tunnel.Route{
-			{Destination: "0.0.0.0/0", Gateway: opts.RemoteAddr, Interface: opts.TUNDevice},
+			{Destination: "0.0.0.0/0", Gateway: opts.RemoteAddr},
 		}
 	} else {
 		opts.Routes = make([]tunnel.Route, 0, len(cfg.Network.Routes))
@@ -249,7 +242,6 @@ func OptionsFromConfig(cfg *config.Config) (Options, error) {
 			opts.Routes = append(opts.Routes, tunnel.Route{
 				Destination: r.Destination,
 				Gateway:     r.Gateway,
-				Interface:   opts.TUNDevice,
 			})
 		}
 	}
@@ -804,7 +796,7 @@ func (c *Client) setupTUN() (tunnel.Tunnel, error) {
 		return c.opts.TUNFactory()
 	}
 
-	tun, err := tunnel.NewTUN(c.opts.TUNDevice, c.opts.MTU)
+	tun, err := tunnel.NewTUN(c.opts.MTU)
 	if err != nil {
 		return nil, fmt.Errorf("create TUN: %w", err)
 	}
