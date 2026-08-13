@@ -4,12 +4,17 @@ import (
 	"math/big"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 )
 
 // TestSaveCRLFileMode проверяет, что CRL пишется с правами 0600.
+// (Unix-only: Windows не поддерживает chmod — всегда 0666.)
 func TestSaveCRLFileMode(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("file mode checks are Unix-only")
+	}
 	path := filepath.Join(t.TempDir(), "crl.json")
 	if err := SaveCRL(NewCRL(), path); err != nil {
 		t.Fatalf("SaveCRL: %v", err)

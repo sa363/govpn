@@ -3,17 +3,15 @@ package ipc
 import (
 	"context"
 	"net"
-	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 )
 
-// listenTest создаёт unix-socket listener во временной директории
-// (кросс-платформенный тест: unix socket доступен на Linux CI).
+// listenTest создаёт listener во временном расположении: unix socket на
+// Unix, named pipe на Windows (путь строит платформенный testSocketPath).
 func listenTest(t *testing.T) net.Listener {
 	t.Helper()
-	path := filepath.Join(t.TempDir(), "vpn-test.sock")
+	path := testSocketPath(t)
 	ln, err := Listen(path)
 	if err != nil {
 		t.Fatalf("Listen(%q): %v", path, err)
@@ -147,14 +145,4 @@ func TestServerCloseUnblocksAccept(t *testing.T) {
 	case <-time.After(3 * time.Second):
 		t.Fatal("Server.Close() blocked on Accept")
 	}
-}
-
-// socketPathOf извлекает путь из unix listener'а для Dial.
-func socketPathOf(t *testing.T, ln net.Listener) string {
-	t.Helper()
-	addr := ln.Addr().String()
-	if !strings.HasPrefix(addr, "@") && !strings.HasPrefix(addr, "/") {
-		t.Fatalf("unexpected listener addr %q", addr)
-	}
-	return addr
 }

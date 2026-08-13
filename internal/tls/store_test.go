@@ -7,6 +7,7 @@ import (
 	"encoding/pem"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 
 	"vpn/pkg/crypto"
@@ -217,7 +218,11 @@ func TestCertStoreApplyBundle(t *testing.T) {
 		t.Fatal("new leaf is not signed by new CA")
 	}
 
-	// Файлы на диске обновлены; ключ — с правами 0600.
+	// Файлы на диске обновлены; ключ — с правами 0600 (Unix-only:
+	// Windows не поддерживает chmod — всегда 0666).
+	if runtime.GOOS == "windows" {
+		t.Skip("file mode checks are Unix-only")
+	}
 	st, err := os.Stat(cliKey)
 	if err != nil {
 		t.Fatalf("stat key: %v", err)
