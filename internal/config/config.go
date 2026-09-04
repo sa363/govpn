@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -35,14 +36,18 @@ type ServerConfig struct {
 	// CAKeyFile — ключ корневого CA. Требуется для автоматической
 	// ротации клиентских сертификатов (cert_push): сервер выпускает
 	// новые листовые сертификаты от этого CA и рассылает их клиентам.
+	// Если не задан, по умолчанию выводится из ca_file (ca.crt → ca.key).
 	CAKeyFile string `yaml:"ca_key_file,omitempty"`
 	// CertPush — включить доставку обновлённых сертификатов
 	// подключённым клиентам (по управляющим кадрам). Требует ca_key_file.
-	CertPush bool `yaml:"cert_push,omitempty"`
+	// По умолчанию включён, если задан ca_key_file. nil — не задано
+	// (применяется значение по умолчанию).
+	CertPush *bool `yaml:"cert_push,omitempty"`
 	// CertWatchInterval — период проверки изменений файлов сертификатов
 	// (server.crt/ca.crt). При обнаружении изменений сервер автоматически
 	// рассылает клиентам новые сертификаты. 0 — авто-ротация отключена
-	// (можно запустить вручную по SIGUSR1).
+	// (можно запустить вручную по SIGUSR1). По умолчанию — 10 минут,
+	// чтобы листовые сертификаты (24ч) обновлялись до истечения срока.
 	CertWatchInterval time.Duration `yaml:"cert_watch_interval,omitempty"`
 	// LeafValidity — срок действия листовых сертификатов, выпускаемых
 	// при ротации. Пустое значение — 24 часа.
@@ -153,6 +158,42 @@ type LoggingConfig struct {
 	Output string `yaml:"output,omitempty"`
 }
 
+// defaultCertWatchInterval — период автоматической проверки файлов
+// сертификатов по умолчанию. Много меньше срока листовых сертификатов
+// (24ч), поэтому ротация успевает произойти до истечения срока.
+const defaultCertWatchInterval = 10 * time.Minute
+
+// CertPushEnabled возвращает, включена ли рассылка обновлённых
+// сертификатов клиентам. По умолчанию включена, если задан ca_key_file.
+func (sc *ServerConfig) CertPushEnabled() bool {
+	if sc.CertPush != nil {
+		return *sc.CertPush
+	}
+	return sc.CAKeyFile != ""
+}
+
+// defaultCAKeyPath выводит путь к ключу CA из пути к сертификату CA:
+// "certs/ca.crt" → "certs/ca.key".
+func defaultCAKeyPath(caFile string) string {
+	ext := filepath.Ext(caFile)
+	if ext == "" {
+		return caFile + ".key"
+	}
+	return caFile[:len(caFile)-len(ext)] + ".key"
+}
+
+// applyDefaults заполняет значения по умолчанию для автоматической
+// ротации сертификатов, чтобы листовые сертификаты (24ч) обновлялись
+// до истечения срока без ручной настройки.
+func (sc *ServerConfig) applyDefaults() {
+	if sc.CertWatchInterval <= 0 {
+		sc.CertWatchInterval = defaultCertWatchInterval
+	}
+	if sc.CAKeyFile == "" && sc.CAFile != "" {
+		sc.CAKeyFile = defaultCAKeyPath(sc.CAFile)
+	}
+}
+
 // Load reads a YAML configuration file and returns a Config.
 func Load(path string) (*Config, error) {
 	data, err := os.ReadFile(path)
@@ -167,6 +208,10 @@ func Load(path string) (*Config, error) {
 
 	if cfg.Server == nil && cfg.Client == nil {
 		return nil, errors.New("config must define either server or client section")
+	}
+
+	if cfg.Server != nil {
+		cfg.Server.applyDefaults()
 	}
 
 	return &cfg, nil

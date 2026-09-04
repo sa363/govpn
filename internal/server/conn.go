@@ -99,11 +99,19 @@ func (s *Server) handleConn(accepted transport.Accepted) {
 	}
 	s.mu.Unlock()
 
+	cc := &clientConn{id: user.ID, ip: user.IP}
 	pc := protocol.NewProtocolConn(conn, protocol.ProtocolOptions{
 		EnableCompression: true,
 		KeepAliveInterval: defaultKeepAliveInterval,
 		KeepAliveTimeout:  defaultKeepAliveTimeout,
+		// Обрабатываем управляющие сообщения клиента: MsgCertAck
+		// подтверждает применение обновления сертификатов (используется
+		// для надёжного переподключения после cert_push).
+		OnControl: func(msgType byte, body []byte) error {
+			return s.handleControl(cc, msgType, body)
+		},
 	})
+	cc.pc = pc
 
 	// Буферизующий writer: пакеты от TUN ставятся в очередь и пишутся
 	// отдельной горутиной, поэтому медленный клиент не блокирует
@@ -125,7 +133,7 @@ func (s *Server) handleConn(accepted transport.Accepted) {
 	defer s.router.Unregister(user.IP)
 
 	s.mu.Lock()
-	s.clients[user.ID] = &clientConn{id: user.ID, ip: user.IP, pc: pc}
+	s.clients[user.ID] = cc
 	s.mu.Unlock()
 	defer s.removeClient(user.ID)
 
@@ -180,6 +188,23 @@ func (s *Server) handleConn(accepted transport.Accepted) {
 	}
 
 	s.log.Info("client disconnected", "id", user.ID, "ip", user.IP.String())
+}
+
+// handleControl обрабатывает управляющие сообщения клиента.
+// MsgCertAck подтверждает применение обновления сертификатов: сервер
+// фиксирует порядковый номер, чтобы не переподключать клиента до того,
+// как он применил новый комплект (иначе клиент переподключился бы со
+// старым/истёкшим сертификатом и был бы отвергнут).
+func (s *Server) handleControl(cc *clientConn, msgType byte, _ []byte) error {
+	switch msgType {
+	case protocol.MsgCertAck:
+		cc.ackMu.Lock()
+		cc.ackedIter = s.push.iter.Load()
+		cc.ackMu.Unlock()
+	default:
+		// Прочие управляющие сообщения клиента игнорируем.
+	}
+	return nil
 }
 
 // release освобождает IP-адрес, если аутентификатор это поддерживает.

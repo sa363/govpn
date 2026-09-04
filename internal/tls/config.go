@@ -185,6 +185,12 @@ func ClientTLSConfig(store *CertStore, serverName string, vr ...VersionRange) *t
 	config := baseConfig(rangeV)
 	config.GetClientCertificate = store.GetClientCertificate
 	config.InsecureSkipVerify = true // проверку выполняем сами — см. VerifyPeerCertificate
+	// Отключаем session resumption: VerifyPeerCertificate выполняется только
+	// при полном handshake, а возобновлённая сессия обходила бы нашу
+	// проверку сертификата (G123). Конфиг и так пересобирается на каждый
+	// dial, но явное отключение исключает обход даже в пределах одного
+	// экземпляра конфига.
+	config.SessionTicketsDisabled = true
 	config.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 		if len(rawCerts) == 0 {
 			return errors.New("tls: no server certificate presented")

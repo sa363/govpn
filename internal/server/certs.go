@@ -64,7 +64,7 @@ func (s *Server) Rotate() error {
 	if err := s.ReloadCerts(); err != nil {
 		return err
 	}
-	if s.cfg.CertPush && s.cfg.CAKeyFile != "" {
+	if s.cfg.CertPushEnabled() && s.cfg.CAKeyFile != "" {
 		return s.pushLeafCerts()
 	}
 	return nil
@@ -78,7 +78,7 @@ func (s *Server) PushCerts() error {
 	if s.store == nil {
 		return errors.New("server: cert store is not set (SetCertStore)")
 	}
-	if !s.cfg.CertPush {
+	if !s.cfg.CertPushEnabled() {
 		return errors.New("server: cert_push is disabled in config")
 	}
 	if s.cfg.CAKeyFile == "" {
@@ -160,14 +160,29 @@ func (s *Server) pushLeafCerts() error {
 	// 3. Через паузу просим клиентов переподключиться. Запускаем в
 	// отдельной горутине, чтобы pushLeafCerts не блокировал вызов.
 	if pushed > 0 {
-		go s.scheduleReconnect(clients)
+		go s.scheduleReconnect(clients, iter)
 	}
 	return nil
 }
 
-// scheduleReconnect отправляет MsgReconnect всем клиентам после паузы.
-func (s *Server) scheduleReconnect(clients []*clientConn) {
-	time.Sleep(s.reconnectDelay)
+// scheduleReconnect ждёт, пока клиенты подтвердят применение обновления
+// (MsgCertAck), затем просит их переподключиться. Ожидание ограничено
+// reconnectDelay: клиенты, не успевшие подтвердить (медленные, потерявшие
+// кадр), всё равно переподключаются — но уже с новыми сертификатами,
+// если успели применить обновление.
+func (s *Server) scheduleReconnect(clients []*clientConn, iter uint64) {
+	deadline := time.Now().Add(s.reconnectDelay)
+	for _, cc := range clients {
+		for {
+			cc.ackMu.Lock()
+			acked := cc.ackedIter >= iter
+			cc.ackMu.Unlock()
+			if acked || time.Now().After(deadline) {
+				break
+			}
+			time.Sleep(50 * time.Millisecond)
+		}
+	}
 	for _, cc := range clients {
 		frame, err := protocol.NewControlFrame(protocol.MsgReconnect, nil)
 		if err != nil {
@@ -213,7 +228,9 @@ func (s *Server) watchCerts() {
 	}
 }
 
-// loadCAKey читает сертификат и ключ CA с диска.
+// loadCAKey читает сертификат и ключ CA с диска. Ключ принимается в
+// форматах PKCS#8, PKCS#1 (RSA) или SEC1 (ECDSA) — как пишет
+// certutil.WriteKey. Возвращает ECDSA-ключ (CA в этом проекте — EC P-256).
 func loadCAKey(caFile, keyFile string) (*x509.Certificate, *ecdsa.PrivateKey, error) {
 	caPEM, err := os.ReadFile(caFile)
 	if err != nil {
@@ -236,9 +253,28 @@ func loadCAKey(caFile, keyFile string) (*x509.Certificate, *ecdsa.PrivateKey, er
 	if keyBlock == nil {
 		return nil, nil, errors.New("server: no PEM block in CA key file")
 	}
-	key, err := x509.ParseECPrivateKey(keyBlock.Bytes)
+	key, err := parseCAKey(keyBlock.Bytes)
 	if err != nil {
 		return nil, nil, fmt.Errorf("server: parse CA key: %w", err)
 	}
 	return caCert, key, nil
+}
+
+// parseCAKey разбирает приватный ключ CA из DER: PKCS#8, PKCS#1 (RSA)
+// или SEC1 (ECDSA). Возвращает ECDSA-ключ; RSA/PKCS#8-ключи отклоняются,
+// так как выпуск листовых сертификатов в этом проекте использует ECDSA.
+func parseCAKey(der []byte) (*ecdsa.PrivateKey, error) {
+	if k, err := x509.ParseECPrivateKey(der); err == nil {
+		return k, nil
+	}
+	if k, err := x509.ParsePKCS8PrivateKey(der); err == nil {
+		if ec, ok := k.(*ecdsa.PrivateKey); ok {
+			return ec, nil
+		}
+		return nil, errors.New("CA key is not ECDSA (PKCS#8)")
+	}
+	if k, err := x509.ParsePKCS1PrivateKey(der); err == nil {
+		return nil, fmt.Errorf("CA key is RSA, want ECDSA (modulus %d bits)", k.N.BitLen())
+	}
+	return nil, errors.New("unsupported CA key format (want PKCS#8, PKCS#1 or SEC1)")
 }

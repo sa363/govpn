@@ -167,6 +167,65 @@ network:
 
 func boolPtr(b bool) *bool { return &b }
 
+// TestLoadServerRotationDefaults проверяет значения по умолчанию для
+// автоматической ротации сертификатов: cert_watch_interval, ca_key_file
+// и cert_push включаются, чтобы листовые сертификаты (24ч) обновлялись
+// до истечения срока.
+func TestLoadServerRotationDefaults(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "server.yaml")
+	cfgData := `
+server:
+  listen_addr: ":8443"
+  cert_file: "certs/server.crt"
+  key_file: "certs/server.key"
+  ca_file: "certs/ca.crt"
+`
+	if err := os.WriteFile(path, []byte(cfgData), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Server.CertWatchInterval <= 0 {
+		t.Fatalf("CertWatchInterval = %v, want > 0 (auto-rotation enabled)", cfg.Server.CertWatchInterval)
+	}
+	if cfg.Server.CAKeyFile != "certs/ca.key" {
+		t.Fatalf("CAKeyFile = %q, want %q (derived from ca_file)", cfg.Server.CAKeyFile, "certs/ca.key")
+	}
+	if !cfg.Server.CertPushEnabled() {
+		t.Fatal("CertPushEnabled() = false, want true (default enabled with ca_key_file)")
+	}
+}
+
+// TestLoadServerRotationExplicitFalse проверяет, что явный cert_push: false
+// уважается (не переопределяется значением по умолчанию).
+func TestLoadServerRotationExplicitFalse(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "server.yaml")
+	cfgData := `
+server:
+  listen_addr: ":8443"
+  cert_file: "certs/server.crt"
+  key_file: "certs/server.key"
+  ca_file: "certs/ca.crt"
+  cert_push: false
+`
+	if err := os.WriteFile(path, []byte(cfgData), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Server.CertPushEnabled() {
+		t.Fatal("CertPushEnabled() = true, want false (explicit cert_push: false)")
+	}
+}
+
 // TestLoadRoutesInvalid проверяет понятную ошибку для неподдерживаемой формы.
 func TestLoadRoutesInvalid(t *testing.T) {
 	dir := t.TempDir()

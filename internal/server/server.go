@@ -61,6 +61,11 @@ type clientConn struct {
 	id string
 	ip net.IP
 	pc *protocol.ProtocolConn
+
+	// ackMu защищает ackedIter — порядковый номер последнего
+	// подтверждённого обновления сертификатов (MsgCertAck).
+	ackMu     sync.Mutex
+	ackedIter uint64
 }
 
 // New создаёт VPN-сервер. Все зависимости передаются явно.
@@ -125,7 +130,7 @@ func (s *Server) Start() error {
 		go s.watchCerts()
 		s.log.Info("cert auto-rotation enabled",
 			"interval", s.cfg.CertWatchInterval,
-			"cert_push", s.cfg.CertPush,
+			"cert_push", s.cfg.CertPushEnabled(),
 			"leaf_validity", s.cfg.LeafValidity)
 	}
 

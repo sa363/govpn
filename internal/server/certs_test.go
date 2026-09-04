@@ -21,6 +21,7 @@ import (
 
 	"vpn/internal/auth"
 	"vpn/internal/config"
+	"vpn/internal/protocol"
 	"vpn/internal/router"
 	vtls "vpn/internal/tls"
 	"vpn/internal/tunnel"
@@ -344,4 +345,69 @@ func TestWatchCertsWithoutCertPush(t *testing.T) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatal("watchCerts did not rotate server certificate without cert_push")
+}
+
+// TestHandleControlCertAck проверяет, что MsgCertAck фиксирует порядковый
+// номер обновления в clientConn (используется для надёжного
+// переподключения после cert_push).
+func TestHandleControlCertAck(t *testing.T) {
+	dir := t.TempDir()
+	caFile, _, _, srvCert, srvKey := genServerPKI(t, dir, "VPN Test CA")
+
+	srvTLS, store, err := vtls.NewServerConfig(srvCert, srvKey, caFile, "")
+	if err != nil {
+		t.Fatalf("server TLS config: %v", err)
+	}
+	srv, _ := newTestServer(t, &config.ServerConfig{CAFile: caFile}, srvTLS, store)
+
+	// Имитируем две рассылки: iter = 1, затем 2.
+	srv.push.iter.Store(1)
+	cc := &clientConn{id: "alice"}
+	if err := srv.handleControl(cc, protocol.MsgCertAck, nil); err != nil {
+		t.Fatalf("handleControl(MsgCertAck): %v", err)
+	}
+	if cc.ackedIter != 1 {
+		t.Fatalf("ackedIter = %d, want 1", cc.ackedIter)
+	}
+
+	// Новая рассылка: iter = 2.
+	srv.push.iter.Store(2)
+	if err := srv.handleControl(cc, protocol.MsgCertAck, nil); err != nil {
+		t.Fatalf("handleControl(MsgCertAck) #2: %v", err)
+	}
+	if cc.ackedIter != 2 {
+		t.Fatalf("ackedIter = %d, want 2", cc.ackedIter)
+	}
+}
+
+// TestParseCAKeyPKCS8 проверяет, что loadCAKey принимает ключ CA в
+// формате PKCS#8 (а не только SEC1), как пишет certutil.WriteKey.
+func TestParseCAKeyPKCS8(t *testing.T) {
+	dir := t.TempDir()
+	caCert, caKey, err := crypto.GenerateCA("VPN Test CA")
+	if err != nil {
+		t.Fatalf("generate CA: %v", err)
+	}
+
+	caFile := filepath.Join(dir, "ca.crt")
+	writePEMFile(t, caFile, "CERTIFICATE", caCert.Raw)
+
+	// Ключ в PKCS#8.
+	keyFile := filepath.Join(dir, "ca.key")
+	der, err := x509.MarshalPKCS8PrivateKey(caKey)
+	if err != nil {
+		t.Fatalf("marshal PKCS#8 key: %v", err)
+	}
+	writePEMFile(t, keyFile, "PRIVATE KEY", der)
+
+	gotCert, gotKey, err := loadCAKey(caFile, keyFile)
+	if err != nil {
+		t.Fatalf("loadCAKey(PKCS#8): %v", err)
+	}
+	if !gotCert.Equal(caCert) {
+		t.Fatal("loaded CA cert mismatch")
+	}
+	if !gotKey.Equal(caKey) {
+		t.Fatal("loaded CA key mismatch")
+	}
 }

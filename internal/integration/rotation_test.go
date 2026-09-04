@@ -35,6 +35,9 @@ func writeECKey(t *testing.T, path string, key *ecdsa.PrivateKey) {
 	writePEMFile(t, path, "EC PRIVATE KEY", keyDER)
 }
 
+// boolPtr возвращает указатель на bool (для *bool полей конфигурации).
+func boolPtr(b bool) *bool { return &b }
+
 // TestCertRotation проверяет полный цикл ротации с доставкой по кадрам:
 //  1. Клиент подключается с сертификатом от CA v1.
 //  2. Сервер получает новые CA v2 + server.crt (перезаписанные на диске)
@@ -96,7 +99,7 @@ func TestCertRotation(t *testing.T) {
 		MTU:          1400,
 		CAFile:       caFile,
 		CAKeyFile:    caKeyFile,
-		CertPush:     true,
+		CertPush:     boolPtr(true),
 		LeafValidity: 2 * time.Hour,
 	}, srvTLS, srvTUN, authenticator, route, discardingLogger())
 	if err != nil {

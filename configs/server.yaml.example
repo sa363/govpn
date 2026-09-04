@@ -8,6 +8,19 @@ server:
   cert_file: "certs/server.crt"
   key_file: "certs/server.key"
   ca_file: "certs/ca.crt"
+  # Ключ корневого CA — нужен для автоматической ротации клиентских
+  # сертификатов (cert_push). По умолчанию выводится из ca_file (ca.key).
+  # ca_key_file: "certs/ca.key"
+  # Автоматическая ротация сертификатов: период проверки файлов
+  # (server.crt/ca.crt). По умолчанию — 10 минут, чтобы листовые
+  # сертификаты (24ч) обновлялись до истечения срока.
+  # cert_watch_interval: "10m"
+  # Рассылка обновлённых сертификатов клиентам. По умолчанию включена,
+  # если задан ca_key_file. Явный false отключает.
+  # cert_push: true
+  # Срок действия листовых сертификатов, выпускаемых при ротации.
+  # По умолчанию — 24 часа.
+  # leaf_validity: "24h"
   client_cert_dir: "certs/clients"
   max_clients: 100
   default_subnet: "10.0.0.0/24"
