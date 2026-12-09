@@ -563,3 +563,53 @@ func TestClientFingerprintChrome(t *testing.T) {
 		t.Fatalf("client run: %v", err)
 	}
 }
+
+// TestClientServerPublicTrust проверяет клиента с server_ca, указывающим на
+// PEM-файл корней (профиль публичного сертификата без внешнего домена):
+// проверка сервера идёт встроенной верификацией, mTLS продолжает работать.
+func TestClientServerPublicTrust(t *testing.T) {
+	_, caFile, srvCert, srvKey, cliCert, cliKey := testPKI(t)
+	_, route, srvTUN, addr := startTestServer(t, caFile, srvCert, srvKey, 10, "tcp")
+
+	clientTLS, store, err := vtls.NewClientConfigWithOptions(cliCert, cliKey, caFile, "127.0.0.1",
+		[]string{"h2"}, vtls.ClientVerifyOptions{ServerCA: caFile})
+	if err != nil {
+		t.Fatalf("client TLS config: %v", err)
+	}
+
+	cliTUN := newMockTUN("tun0", 1400)
+	c, err := client.New(clientTLS, client.Options{
+		ServerAddr:  addr,
+		LocalAddr:   "10.0.0.2/24",
+		RemoteAddr:  "10.0.0.1",
+		MTU:         1400,
+		Transport:   "tcp",
+		DialTimeout: 3 * time.Second,
+		ALPN:        []string{"h2"},
+		ServerCA:    caFile,
+		TUNFactory:  func() (tunnel.Tunnel, error) { return cliTUN, nil },
+		NetworkOps:  noopNetworkOps(),
+		CertStore:   store,
+	}, discardingLogger())
+	if err != nil {
+		t.Fatalf("create client: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- c.Run(ctx) }()
+
+	waitForClient(t, route, 1)
+
+	pkt := ipv4Packet("10.0.0.2", "8.8.8.8", 1, []byte("public-trust"))
+	cliTUN.inject(pkt)
+	got := drainWithTimeout(t, srvTUN, 5*time.Second)
+	if !bytes.Equal(got, pkt) {
+		t.Fatal("server TUN packet mismatch")
+	}
+
+	cancel()
+	if err := <-runDone; err != nil {
+		t.Fatalf("client run: %v", err)
+	}
+}

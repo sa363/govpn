@@ -58,6 +58,12 @@ type ServerConfig struct {
 	// дольше серверного листа (он офлайн), поэтому по умолчанию 30 дней.
 	// Не зависит от leaf_validity: тот задаёт срок только серверного листа.
 	ClientLeafValidity time.Duration `yaml:"client_leaf_validity,omitempty"`
+	// CertAutoRenew — самопродление серверного листа от ca_key_file.
+	// false — серверный сертификат обновляет внешний ACME-клиент
+	// (публичный сертификат): сервер только перечитывает файлы при
+	// изменении. Клиентские листы (cert_push) продолжают продлеваться.
+	// nil — значение по умолчанию (true).
+	CertAutoRenew *bool `yaml:"cert_auto_renew,omitempty"`
 }
 
 // ClientConfig holds client-specific settings.
@@ -93,6 +99,13 @@ type TLSConfig struct {
 	// ClientHello Go. Используется только клиентом; с transport: quic
 	// несовместим (QUIC Initial всё равно расшифровывается DPI).
 	Fingerprint string `yaml:"fingerprint,omitempty"`
+	// ServerCA — как клиент проверяет серверный сертификат:
+	//   ""        — pinned: CA из ca_file (приватный CA, как раньше);
+	//   "system"  — системные корневые сертификаты (публичный сертификат,
+	//               например Let's Encrypt);
+	//   "/path"   — PEM-файл с корнями для проверки сервера.
+	// Клиентский сертификат (mTLS) отправляется во всех режимах.
+	ServerCA string `yaml:"server_ca,omitempty"`
 }
 
 // DefaultALPN — протоколы ALPN по умолчанию. Снаружи handshake выглядит
@@ -213,6 +226,25 @@ func (sc *ServerConfig) CertPushEnabled() bool {
 		return *sc.CertPush
 	}
 	return sc.CAKeyFile != ""
+}
+
+// CertAutoRenewEnabled возвращает, включено ли самопродление серверного
+// листа. По умолчанию включено; false — серверный сертификат обновляет
+// внешний ACME-клиент (cert_push клиентских листов не затрагивается).
+func (sc *ServerConfig) CertAutoRenewEnabled() bool {
+	if sc.CertAutoRenew != nil {
+		return *sc.CertAutoRenew
+	}
+	return true
+}
+
+// ServerCA возвращает способ проверки серверного сертификата клиентом
+// ("" — pinned по ca_file, "system" — системные корни, иначе путь к PEM).
+func (c *Config) ServerCA() string {
+	if c == nil || c.TLS == nil {
+		return ""
+	}
+	return c.TLS.ServerCA
 }
 
 // defaultCAKeyPath выводит путь к ключу CA из пути к сертификату CA:

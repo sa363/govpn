@@ -358,3 +358,44 @@ func TestClientFingerprint(t *testing.T) {
 		t.Fatalf("fingerprint = %q, want Chrome", got)
 	}
 }
+
+// TestServerCA: по умолчанию проверка pinned (""), значение читается как есть.
+func TestServerCA(t *testing.T) {
+	if got := clientConfigWithTLS(t, "").ServerCA(); got != "" {
+		t.Fatalf("default server_ca = %q, want empty (pinned)", got)
+	}
+	cfg := clientConfigWithTLS(t, "tls:\n  server_ca: \"system\"\n")
+	if got := cfg.ServerCA(); got != "system" {
+		t.Fatalf("server_ca = %q, want system", got)
+	}
+}
+
+// TestCertAutoRenewEnabled: по умолчанию включено, явный false выключает,
+// значение читается из YAML.
+func TestCertAutoRenewEnabled(t *testing.T) {
+	if !(&ServerConfig{}).CertAutoRenewEnabled() {
+		t.Fatal("default cert_auto_renew = false, want true")
+	}
+
+	dir := t.TempDir()
+	path := filepath.Join(dir, "server.yaml")
+	data := `
+server:
+  listen_addr: ":443"
+  transport: "tcp"
+  cert_file: "certs/server.crt"
+  key_file: "certs/server.key"
+  ca_file: "certs/ca.crt"
+  cert_auto_renew: false
+`
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	if cfg.Server.CertAutoRenewEnabled() {
+		t.Fatal("cert_auto_renew: false not applied")
+	}
+}

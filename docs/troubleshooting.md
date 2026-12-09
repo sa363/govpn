@@ -28,6 +28,20 @@
   `server listening transport=dual addr=:443`. Если сервер слушает только
   один транспорт (transport=tcp/quic) — проверьте `server.transport`.
 
+**Публичный сертификат (`tls.server_ca`) и ACME:**
+
+- `x509: certificate signed by unknown authority` — серверный сертификат не
+  проходит проверку в режиме `system`/файла. Проверить: срок действия, что
+  `server_addr` — домен из SAN, корни в `server_ca` актуальны. Быстрый откат
+  к прежнему поведению: `server_ca: ""` (pinned по `ca_file`).
+- `x509: certificate is valid for vpn.example.com, not 1.2.3.4` — клиент
+  подключается по IP, а сертификат выпущен на домен: указать домен в
+  `server_addr`.
+- `cert_auto_renew: false`, а сертификат истёк — внешний ACME-клиент не
+  обновил файлы: проверить `certbot renew`/таймер и что `cert_file`/
+  `key_file` указывают на актуальные `fullchain.pem`/`privkey.pem`.
+  Сервер подхватывает изменения сам (`cert_watch_interval`), рестарт не нужен.
+
 ## 2. Соединение есть, но пакеты не ходят
 
 - **Клиент → сервер, но нет ответа из интернета**: на сервере не включён NAT.

@@ -150,6 +150,7 @@ func (s *Server) Start() error {
 		s.log.Info("cert auto-rotation enabled",
 			"interval", s.cfg.CertWatchInterval,
 			"cert_push", s.cfg.CertPushEnabled(),
+			"server_auto_renew", s.cfg.CertAutoRenewEnabled(),
 			"leaf_validity", s.cfg.LeafValidity)
 	}
 

@@ -5,6 +5,8 @@ import (
 	"crypto/x509"
 	"errors"
 	"fmt"
+	"os"
+	"strings"
 	"time"
 
 	"vpn/pkg/crypto"
@@ -190,6 +192,21 @@ func NewClientConfigALPN(certFile, keyFile, caFile, serverName string, alpn []st
 	return ClientTLSConfigALPN(store, serverName, alpn, vr...), store, nil
 }
 
+// NewClientConfigWithOptions — клиентский конфиг с явным способом проверки
+// серверного сертификата (pinned/system/файл корней).
+func NewClientConfigWithOptions(certFile, keyFile, caFile, serverName string,
+	alpn []string, verify ClientVerifyOptions, vr ...VersionRange) (*tls.Config, *CertStore, error) {
+	store, err := NewCertStore(certFile, keyFile, caFile, "")
+	if err != nil {
+		return nil, nil, err
+	}
+	cfg, err := ClientTLSConfigWithOptions(store, serverName, alpn, verify, vr...)
+	if err != nil {
+		return nil, nil, err
+	}
+	return cfg, store, nil
+}
+
 // ClientTLSConfig собирает клиентский TLS-конфиг поверх уже созданного
 // хранилища. Позволяет пересобрать конфиг после ApplyBundle (например,
 // при каждом dial клиента) без повторного чтения файлов.
@@ -200,8 +217,19 @@ func ClientTLSConfig(store *CertStore, serverName string, vr ...VersionRange) *t
 	return ClientTLSConfigALPN(store, serverName, nil, vr...)
 }
 
-// ClientTLSConfigALPN — то же, что ClientTLSConfig, но с ALPN.
-func ClientTLSConfigALPN(store *CertStore, serverName string, alpn []string, vr ...VersionRange) *tls.Config {
+// ClientVerifyOptions — как клиент проверяет серверный сертификат.
+type ClientVerifyOptions struct {
+	// ServerCA: "" — pinned (CA из ca_file, приватный CA проекта);
+	// "system" — системные корневые сертификаты; иначе путь к PEM-файлу
+	// с корнями (например, ISRG Root X1 для Let's Encrypt).
+	ServerCA string
+}
+
+// ClientTLSConfigWithOptions собирает клиентский TLS-конфиг с выбранным
+// способом проверки серверного сертификата. Клиентский сертификат
+// (mTLS) отправляется во всех режимах.
+func ClientTLSConfigWithOptions(store *CertStore, serverName string, alpn []string,
+	verify ClientVerifyOptions, vr ...VersionRange) (*tls.Config, error) {
 	rangeV := VersionRange{}
 	if len(vr) > 0 {
 		rangeV = vr[0]
@@ -209,13 +237,33 @@ func ClientTLSConfigALPN(store *CertStore, serverName string, alpn []string, vr 
 
 	config := baseConfig(rangeV, alpn)
 	config.GetClientCertificate = store.GetClientCertificate
-	config.InsecureSkipVerify = true // проверку выполняем сами — см. VerifyPeerCertificate
-	// Отключаем session resumption: VerifyPeerCertificate выполняется только
-	// при полном handshake, а возобновлённая сессия обходила бы нашу
-	// проверку сертификата (G123). Конфиг и так пересобирается на каждый
-	// dial, но явное отключение исключает обход даже в пределах одного
-	// экземпляра конфига.
+	// Отключаем session resumption: проверка сертификата выполняется на
+	// полном handshake (см. комментарий в ClientTLSConfigALPN).
 	config.SessionTicketsDisabled = true
+
+	switch mode := strings.TrimSpace(verify.ServerCA); {
+	case mode == "":
+		applyPinnedVerify(config, store, serverName)
+	case strings.EqualFold(mode, "system"):
+		// Проверка силами crypto/tls: RootCAs nil → системные корни,
+		// ServerName включает проверку hostname/SAN.
+		config.ServerName = serverName
+	default:
+		pool, err := loadCertPool(mode)
+		if err != nil {
+			return nil, err
+		}
+		config.RootCAs = pool
+		config.ServerName = serverName
+	}
+	return config, nil
+}
+
+// applyPinnedVerify включает pinned-проверку: серверный сертификат должен
+// быть подписан CA из хранилища (ca_file), срок действия и hostname
+// проверяются вручную (InsecureSkipVerify отключает встроенную проверку).
+func applyPinnedVerify(config *tls.Config, store *CertStore, serverName string) {
+	config.InsecureSkipVerify = true // проверку выполняем сами — см. VerifyPeerCertificate
 	config.VerifyPeerCertificate = func(rawCerts [][]byte, _ [][]*x509.Certificate) error {
 		if len(rawCerts) == 0 {
 			return errors.New("tls: no server certificate presented")
@@ -245,5 +293,38 @@ func ClientTLSConfigALPN(store *CertStore, serverName string, alpn []string, vr 
 		}
 		return nil
 	}
+}
+
+// loadCertPool читает PEM-файл с корневыми сертификатами.
+func loadCertPool(path string) (*x509.CertPool, error) {
+	pemData, err := os.ReadFile(path)
+	if err != nil {
+		return nil, fmt.Errorf("tls: read server_ca %q: %w", path, err)
+	}
+	pool := x509.NewCertPool()
+	if !pool.AppendCertsFromPEM(pemData) {
+		return nil, fmt.Errorf("tls: no certificates in server_ca %q", path)
+	}
+	return pool, nil
+}
+
+// ClientTLSConfigALPN — то же, что ClientTLSConfig, но с ALPN.
+// Проверка серверного сертификата — pinned по ca_file (см.
+// ClientTLSConfigWithOptions для публичного сертификата).
+func ClientTLSConfigALPN(store *CertStore, serverName string, alpn []string, vr ...VersionRange) *tls.Config {
+	rangeV := VersionRange{}
+	if len(vr) > 0 {
+		rangeV = vr[0]
+	}
+
+	config := baseConfig(rangeV, alpn)
+	config.GetClientCertificate = store.GetClientCertificate
+	// Отключаем session resumption: VerifyPeerCertificate выполняется только
+	// при полном handshake, а возобновлённая сессия обходила бы нашу
+	// проверку сертификата (G123). Конфиг и так пересобирается на каждый
+	// dial, но явное отключение исключает обход даже в пределах одного
+	// экземпляра конфига.
+	config.SessionTicketsDisabled = true
+	applyPinnedVerify(config, store, serverName)
 	return config
 }

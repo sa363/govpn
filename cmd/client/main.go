@@ -88,7 +88,8 @@ func runClient(ctx context.Context, cfg *config.Config, log *slog.Logger, ipcEna
 		}
 	}
 
-	tlsConfig, certStore, err := tls.NewClientConfigALPN(cfg.Client.CertFile, cfg.Client.KeyFile, cfg.Client.CAFile, serverName, cfg.ALPNProtos(), vr)
+	tlsConfig, certStore, err := tls.NewClientConfigWithOptions(cfg.Client.CertFile, cfg.Client.KeyFile, cfg.Client.CAFile,
+		serverName, cfg.ALPNProtos(), tls.ClientVerifyOptions{ServerCA: cfg.ServerCA()}, vr)
 	if err != nil {
 		return fmt.Errorf("tls config: %w", err)
 	}

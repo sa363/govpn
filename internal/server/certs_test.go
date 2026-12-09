@@ -544,3 +544,52 @@ func TestParseCAKeyPKCS8(t *testing.T) {
 		t.Fatal("loaded CA key mismatch")
 	}
 }
+
+// TestCertAutoRenewDisabled: с cert_auto_renew: false серверный лист не
+// перевыпускается — его обновляет внешний ACME-клиент (certbot).
+func TestCertAutoRenewDisabled(t *testing.T) {
+	dir := t.TempDir()
+	caCert, caKey, err := crypto.GenerateCA("VPN Test CA")
+	if err != nil {
+		t.Fatalf("generate CA: %v", err)
+	}
+	caFile := filepath.Join(dir, "ca.crt")
+	writePEMFile(t, caFile, "CERTIFICATE", caCert.Raw)
+	caKeyFile := filepath.Join(dir, "ca.key")
+	writeECKey(t, caKeyFile, caKey)
+
+	srvCertFile := filepath.Join(dir, "server.crt")
+	srvKeyFile := filepath.Join(dir, "server.key")
+	short, err := crypto.GenerateServerCertValidity(caCert, caKey, "127.0.0.1", 2*time.Second)
+	if err != nil {
+		t.Fatalf("generate short server cert: %v", err)
+	}
+	writePEMFile(t, srvCertFile, "CERTIFICATE", short.Certificate[0])
+	writeECKey(t, srvKeyFile, short.PrivateKey.(*ecdsa.PrivateKey))
+
+	srvTLS, store, err := vtls.NewServerConfig(srvCertFile, srvKeyFile, caFile, "")
+	if err != nil {
+		t.Fatalf("server TLS config: %v", err)
+	}
+	before := storeLeafDER(t, store)
+
+	disabled := false
+	srv, _ := newTestServer(t, &config.ServerConfig{
+		CAFile:            caFile,
+		CAKeyFile:         caKeyFile,
+		CertWatchInterval: 20 * time.Millisecond,
+		LeafValidity:      time.Hour,
+		CertAutoRenew:     &disabled,
+	}, srvTLS, store)
+
+	if err := srv.Start(); err != nil {
+		t.Fatalf("start server: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	// Несколько тиков watcher: лист остаётся прежним.
+	time.Sleep(100 * time.Millisecond)
+	if after := storeLeafDER(t, store); !bytes.Equal(before, after) {
+		t.Fatal("server certificate was renewed despite cert_auto_renew=false")
+	}
+}

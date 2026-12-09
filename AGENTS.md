@@ -74,6 +74,11 @@ README и docs — на русском.
   `tls.alpn: []`), паддинг keep-alive 64 байта и джиттер интервала ±20%.
   `tls.fingerprint` (uTLS: chrome/firefox/safari/random) — только TCP:
   с `transport: quic` это ошибка конфига, а `auto` при отпечатке идёт по TCP.
+- Публичный сертификат: клиент проверяет сервер по `tls.server_ca`
+  (`""` — pinned по `ca_file`, `"system"` — системные корни, путь — PEM),
+  mTLS при этом не меняется. Для ACME-сертификата на сервере
+  `cert_auto_renew: false` (иначе сервер перевыпустит лист от приватного CA);
+  перечитывание файлов по mtime и `cert_push` клиентских листов остаются.
 - Ротация: сервер следит за `server.crt`/`ca.crt` (`cert_watch_interval`, по
   умолчанию 10m) и **сам продлевает** свои и клиентские листы по `NotAfter`
   (за треть срока), для чего нужен `ca.key`; `cert_push` (включён по

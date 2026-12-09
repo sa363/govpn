@@ -77,6 +77,9 @@ type Options struct {
 	// Fingerprint — отпечаток ClientHello uTLS для TCP-транспорта
 	// ("chrome", "firefox", "safari", "random"). Пусто — обычный Go.
 	Fingerprint string
+	// ServerCA — способ проверки серверного сертификата: "" — pinned по
+	// ca_file, "system" — системные корни, иначе путь к PEM.
+	ServerCA string
 	// TUNFactory — опциональная фабрика TUN-устройства. Если задана,
 	// используется вместо создания реального TUN-интерфейса
 	// (полезно для тестов и эмуляции).
@@ -334,6 +337,7 @@ func OptionsFromConfig(cfg *config.Config) (Options, error) {
 
 	// Маскировка TLS: ALPN (по умолчанию h2) и отпечаток ClientHello.
 	opts.ALPN = cfg.ALPNProtos()
+	opts.ServerCA = strings.TrimSpace(cfg.ServerCA())
 	opts.Fingerprint = strings.ToLower(strings.TrimSpace(cfg.ClientFingerprint()))
 	if opts.Fingerprint != "" {
 		if opts.Transport == "quic" {
@@ -670,7 +674,12 @@ func (c *Client) dial(ctx context.Context) (net.Conn, string, error) {
 	// сразу использует свежие сертификаты и CA.
 	tlsConfig := c.tlsConfig
 	if c.opts.CertStore != nil {
-		tlsConfig = vtls.ClientTLSConfigALPN(c.opts.CertStore, serverHost(c.opts.ServerAddr), c.opts.ALPN)
+		cfg, err := vtls.ClientTLSConfigWithOptions(c.opts.CertStore, serverHost(c.opts.ServerAddr),
+			c.opts.ALPN, vtls.ClientVerifyOptions{ServerCA: c.opts.ServerCA})
+		if err != nil {
+			return nil, "", err
+		}
+		tlsConfig = cfg
 	}
 
 	// uTLS (tls.fingerprint) работает только поверх TCP: QUIC Initial

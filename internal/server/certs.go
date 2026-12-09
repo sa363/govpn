@@ -234,6 +234,11 @@ func (s *Server) renewServerCertIfNeeded() error {
 	if s.store == nil {
 		return nil
 	}
+	// Публичный сертификат (ACME) продлевает внешний клиент: сервер не
+	// должен перевыпускать его от приватного CA, иначе handshake сломается.
+	if !s.cfg.CertAutoRenewEnabled() {
+		return nil
+	}
 	leaf := s.store.LeafCertificate()
 	if leaf == nil || !s.certNeedsRenewal(leaf.NotAfter, s.leafValidity()) {
 		return nil

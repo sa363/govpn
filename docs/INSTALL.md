@@ -169,6 +169,10 @@ server:
   cert_file: "/etc/vpn/certs/server.crt"
   key_file: "/etc/vpn/certs/server.key"
   ca_file: "/etc/vpn/certs/ca.crt"
+  # Самопродление серверного листа (по умолчанию true). Для публичного
+  # сертификата (ACME) поставьте false — лист обновляет certbot, сервер
+  # только перечитывает файлы; клиентские листы продлеваются как обычно.
+  # cert_auto_renew: false
   client_cert_dir: "/etc/vpn/certs/clients"   # доверенные клиенты
   max_clients: 100               # лимит одновременных подключений
   default_subnet: "10.0.0.0/24"  # подсеть по умолчанию
@@ -254,6 +258,9 @@ tls:
   # Отпечаток ClientHello (uTLS): chrome | firefox | safari | random.
   # Только TCP: с transport: quic несовместим, auto идёт по TCP.
   # fingerprint: "chrome"
+  # Проверка серверного сертификата: "" — pinned по ca_file (по умолчанию),
+  # "system" — системные корни (публичный сертификат), "/path" — PEM.
+  # server_ca: "system"
 
 tunnel:
   mode: "tun"
@@ -294,6 +301,53 @@ ClientHello на браузерный (uTLS) — только для TCP; при
 QUIC в этом случае не используется. Маскировка не скрывает mTLS с
 приватным CA от активного зондирования и не защищает от блокировки по
 IP:порту.
+
+### Публичный сертификат, домен и порт 443
+
+Чтобы пассивно трафик не отличался от обычного HTTPS к домену (вместо
+«TLS на IP хостера с приватным CA»):
+
+1. Заведите DNS-записи `A`/`AAAA` на домен, например `vpn.example.com`.
+2. Выпустите публичный сертификат (Let's Encrypt):
+
+   ```bash
+   sudo certbot certonly --standalone -d vpn.example.com
+   # файлы: /etc/letsencrypt/live/vpn.example.com/{fullchain,privkey}.pem
+   ```
+
+3. В `/etc/vpn/server.yaml`:
+
+   ```yaml
+   server:
+     listen_addr: ":443"
+     cert_file: "/etc/vpn/certs/fullchain.pem"
+     key_file: "/etc/vpn/certs/privkey.pem"
+     ca_file: "/etc/vpn/certs/ca.crt"      # приватный CA — для клиентов
+     ca_key_file: "/etc/vpn/certs/ca.key"  # нужен для cert_push
+     cert_auto_renew: false                # лист обновляет certbot
+   ```
+
+   `fullchain.pem`/`privkey.pem` скопируйте в `/etc/vpn/certs/` (или
+   смонтируйте каталог letsencrypt) — каталог должен быть доступен на
+   запись только root.
+
+4. В клиентском конфиге: `server_addr: "vpn.example.com:443"` и
+   `tls.server_ca: "system"` (проверка публичного сертификата и hostname).
+
+5. После `certbot renew` сервер сам перечитает изменённые файлы
+   (`cert_watch_interval`, по умолчанию 10 минут) — перезапуск не нужен.
+   Клиентские листы (`cert_push`) продолжают продлеваться от `ca.key`.
+
+Проверка снаружи:
+
+```bash
+openssl s_client -connect vpn.example.com:443 -servername vpn.example.com \
+  -alpn h2 </dev/null 2>&1 | grep -E 'subject=|ALPN|Verify return'
+```
+
+Ожидается публичная цепочка, `ALPN protocol: h2` и `Verify return code: 0`.
+Активная проба всё равно увидит требование клиентского сертификата (mTLS) —
+это ограничение метода, а не ошибка настройки.
 
 ## 8. Шаг 6. Запуск и проверка
 
