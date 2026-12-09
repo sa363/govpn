@@ -260,7 +260,8 @@ tls:
   # ALPN по умолчанию ["h2"]; явный пустой список отключает.
   # alpn: ["h2"]
   # Отпечаток ClientHello (uTLS): chrome | firefox | safari | random.
-  # Только TCP: с transport: quic несовместим, auto идёт по TCP.
+  # Только TCP: с transport: quic несовместим; в auto QUIC пробуется
+  # первым, отпечаток применяется к TCP-fallback.
   # fingerprint: "chrome"
   # Проверка серверного сертификата: "" — pinned по ca_file (по умолчанию),
   # "system" — системные корни (публичный сертификат), "/path" — PEM.

@@ -26,8 +26,9 @@ tls:
   # явный пустой список отключает ALPN.
   # alpn: ["h2"]
   # Отпечаток ClientHello (uTLS): "chrome", "firefox", "safari", "random".
-  # Убирает узнаваемый JA3/JA4 Go-клиента. Работает только по TCP: с
-  # transport: quic несовместим, а auto при включённом отпечатке идёт по TCP.
+  # Применяется только к TCP: QUIC Initial виден DPI, поэтому с
+  # transport: quic несовместим. В auto QUIC пробуется первым, отпечаток —
+  # для TCP-fallback.
   # fingerprint: "chrome"
   # Проверка серверного сертификата:
   #   ""       — pinned по ca_file (приватный CA, по умолчанию);

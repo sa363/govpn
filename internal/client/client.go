@@ -76,6 +76,8 @@ type Options struct {
 	ALPN []string
 	// Fingerprint — отпечаток ClientHello uTLS для TCP-транспорта
 	// ("chrome", "firefox", "safari", "random"). Пусто — обычный Go.
+	// В режиме auto QUIC пробуется первым, а отпечаток применяется к
+	// TCP-fallback (QUIC Initial всё равно виден DPI).
 	Fingerprint string
 	// ServerCA — способ проверки серверного сертификата: "" — pinned по
 	// ca_file, "system" — системные корни, иначе путь к PEM.
@@ -739,9 +741,9 @@ func (c *Client) dial(ctx context.Context) (net.Conn, string, error) {
 		tlsConfig = cfg
 	}
 
-	// uTLS (tls.fingerprint) работает только поверх TCP: QUIC Initial
-	// расшифровывается DPI независимо от ClientHello, поэтому при
-	// включённом отпечатке режим auto сразу идёт по TCP.
+	// tls.fingerprint (uTLS) применяется только к TCP-диалу: QUIC Initial
+	// всё равно расшифровывается DPI. В auto QUIC пробуется первым,
+	// отпечаток используется при fallback на TCP.
 	useFingerprint := c.opts.Fingerprint != ""
 
 	// ip_family: явно выбранное семейство адресов. Нужно, когда один из
@@ -778,21 +780,21 @@ func (c *Client) dial(ctx context.Context) (net.Conn, string, error) {
 		}
 		return conn, "tcp", nil
 
-	default: // "auto": QUIC-first, fallback на TCP.
-		if useFingerprint {
-			c.log.Info("tls fingerprint enabled: QUIC skipped, using TCP",
-				"fingerprint", c.opts.Fingerprint)
-			conn, err := dialTCP()
-			if err != nil {
-				return nil, "", fmt.Errorf("dial %s: %w", c.opts.ServerAddr, err)
-			}
-			return conn, "tcp", nil
-		}
+	default: // "auto": QUIC-first, TCP-fallback.
+		// tls.fingerprint (uTLS) относится только к TCP: QUIC Initial всё
+		// равно расшифровывается DPI, поэтому отпечаток там бесполезен, но
+		// и отказываться от QUIC в auto не нужно — fallback пойдёт с
+		// браузерным ClientHello.
 		conn, err := transport.DialQUIC(ctx, dialAddr, tlsConfig, timeout)
 		if err == nil {
 			return conn, "quic", nil
 		}
-		c.log.Warn("QUIC dial failed, falling back to TCP", "error", err)
+		if useFingerprint {
+			c.log.Info("QUIC dial failed, falling back to TCP with uTLS fingerprint",
+				"fingerprint", c.opts.Fingerprint, "error", err)
+		} else {
+			c.log.Warn("QUIC dial failed, falling back to TCP", "error", err)
+		}
 		conn, err = dialTCP()
 		if err != nil {
 			return nil, "", fmt.Errorf("dial %s: %w", c.opts.ServerAddr, err)

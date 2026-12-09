@@ -73,7 +73,8 @@ README и docs — на русском.
 - Маскировка TLS включена по умолчанию: ALPN `["h2"]` (отключается явным
   `tls.alpn: []`), паддинг keep-alive 64 байта и джиттер интервала ±20%.
   `tls.fingerprint` (uTLS: chrome/firefox/safari/random) — только TCP:
-  с `transport: quic` это ошибка конфига, а `auto` при отпечатке идёт по TCP.
+  с `transport: quic` это ошибка конфига; в `auto` QUIC пробуется первым,
+  а отпечаток применяется к TCP-fallback.
 - Публичный сертификат: клиент проверяет сервер по `tls.server_ca`
   (`""` — pinned по `ca_file`, `"system"` — системные корни, путь — PEM),
   mTLS при этом не меняется. Для ACME-сертификата на сервере
@@ -88,6 +89,10 @@ README и docs — на русском.
   порту: остальные Gateway выпадают с `All listeners are conflicting`.
   На vdska поэтому `gateway.enabled=false`, а SNI-маршрут
   `v1.kurtc.ru → 127.0.0.1:9444` живёт в системном haproxy.
+- QUIC снаружи: HUG UDPRoute не поддерживает, HAProxy 2.4 без `mode udp` —
+  `443/udp` заворачивается на `9444/udp` через iptables REDIRECT
+  (`deploy/govpn-udp443.service`). В `auto` клиент пробует QUIC первым,
+  uTLS-отпечаток применяется только к TCP-fallback.
 - Ротация: сервер следит за `server.crt`/`ca.crt` (`cert_watch_interval`, по
   умолчанию 10m) и **сам продлевает** свои и клиентские листы по `NotAfter`
   (за треть срока), для чего нужен `ca.key`; `cert_push` (включён по

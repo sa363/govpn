@@ -1,0 +1,28 @@
+[Unit]
+# QUIC: внешний UDP/443 -> VPN-сервер (hostNetwork pod слушает 9444/udp).
+#
+# HAProxy Unified Gateway 1.1.2 не поддерживает Gateway API UDPRoute
+# ("All listeners have unsupported protocols"), а системный HAProxy 2.4 в
+# Ubuntu 22.04 собран без `mode udp`. Поэтому 443/udp заворачиваем ядром.
+#
+# Установка:
+#   sudo install -m 0644 deploy/govpn-udp443.service /etc/systemd/system/
+#   sudo systemctl daemon-reload && sudo systemctl enable --now govpn-udp443
+Description=govpn: redirect UDP/443 to VPN server 9444 (QUIC)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+ExecStart=/bin/sh -c '\
+  iptables  -t nat -C PREROUTING -p udp --dport 443 -j REDIRECT --to-ports 9444 2>/dev/null || \
+  iptables  -t nat -A PREROUTING -p udp --dport 443 -j REDIRECT --to-ports 9444; \
+  ip6tables -t nat -C PREROUTING -p udp --dport 443 -j REDIRECT --to-ports 9444 2>/dev/null || \
+  ip6tables -t nat -A PREROUTING -p udp --dport 443 -j REDIRECT --to-ports 9444'
+ExecStop=/bin/sh -c '\
+  iptables  -t nat -D PREROUTING -p udp --dport 443 -j REDIRECT --to-ports 9444 2>/dev/null || true; \
+  ip6tables -t nat -D PREROUTING -p udp --dport 443 -j REDIRECT --to-ports 9444 2>/dev/null || true'
+
+[Install]
+WantedBy=multi-user.target

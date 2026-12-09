@@ -132,6 +132,25 @@ HTTPS/Terminate листенерами других Gateway (food.kurtc.ru, tm.k
 можно включить `gateway.enabled: true` и использовать TLSRoute — чарт
 поддерживает оба варианта.
 
+### QUIC (UDP/443)
+
+HUG 1.1.2 не поддерживает UDP-листенеры и UDPRoute (`All listeners have
+unsupported protocols`), а системный HAProxy 2.4 в Ubuntu 22.04 собран без
+`mode udp`. Поэтому внешний `443/udp` заворачивается на VPN-сервер
+(`hostNetwork`, `9444/udp`) средствами ядра:
+
+```bash
+sudo install -m 0644 deploy/govpn-udp443.service /etc/systemd/system/
+sudo systemctl daemon-reload
+sudo systemctl enable --now govpn-udp443
+```
+
+Юнит ставит `iptables`/`ip6tables`-правило `REDIRECT --to-ports 9444` для
+UDP/443 и снимает его при остановке (идемпотентно, переживает перезагрузку).
+Клиент после этого может использовать `transport: "quic"` или `"auto"`;
+в `auto` QUIC пробуется первым, а `tls.fingerprint` (uTLS) применяется
+только к TCP-fallback.
+
 ## Обновление сертификата
 
 cert-manager продлевает `Certificate` и обновляет Secret; kubelet

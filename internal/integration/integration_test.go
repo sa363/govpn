@@ -508,8 +508,8 @@ func TestClientServerIPv6PacketFlow(t *testing.T) {
 }
 
 // TestClientFingerprintChrome проверяет сквозной поток с отпечатком
-// ClientHello Chrome: при tls.fingerprint режим auto идёт по TCP, mTLS с
-// клиентским сертификатом проходит, пакеты ходят в обе стороны.
+// ClientHello Chrome: в auto сначала пробуется QUIC, отпечаток применяется
+// к TCP-fallback; mTLS и обмен пакетами работают.
 func TestClientFingerprintChrome(t *testing.T) {
 	_, caFile, srvCert, srvKey, cliCert, cliKey := testPKI(t)
 	_, route, srvTUN, addr := startTestServerOpts(t, caFile, srvCert, srvKey, 10, "dual",
@@ -602,6 +602,56 @@ func TestClientServerPublicTrust(t *testing.T) {
 	waitForClient(t, route, 1)
 
 	pkt := ipv4Packet("10.0.0.2", "8.8.8.8", 1, []byte("public-trust"))
+	cliTUN.inject(pkt)
+	got := drainWithTimeout(t, srvTUN, 5*time.Second)
+	if !bytes.Equal(got, pkt) {
+		t.Fatal("server TUN packet mismatch")
+	}
+
+	cancel()
+	if err := <-runDone; err != nil {
+		t.Fatalf("client run: %v", err)
+	}
+}
+
+// TestClientFingerprintUsesQUIC: в режиме auto uTLS-отпечаток не отключает
+// QUIC — клиент подключается по QUIC к серверу, который слушает только UDP
+// (TCP-fallback тут невозможен).
+func TestClientFingerprintUsesQUIC(t *testing.T) {
+	_, caFile, srvCert, srvKey, cliCert, cliKey := testPKI(t)
+	_, route, srvTUN, addr := startTestServerOpts(t, caFile, srvCert, srvKey, 10, "quic",
+		nil, nil, []string{"h2"})
+
+	clientTLS, store, err := vtls.NewClientConfigALPN(cliCert, cliKey, caFile, "127.0.0.1", []string{"h2"})
+	if err != nil {
+		t.Fatalf("client TLS config: %v", err)
+	}
+
+	cliTUN := newMockTUN("tun0", 1400)
+	c, err := client.New(clientTLS, client.Options{
+		ServerAddr:  addr,
+		LocalAddr:   "10.0.0.2/24",
+		RemoteAddr:  "10.0.0.1",
+		MTU:         1400,
+		Transport:   "auto",
+		DialTimeout: 3 * time.Second,
+		ALPN:        []string{"h2"},
+		Fingerprint: "chrome",
+		TUNFactory:  func() (tunnel.Tunnel, error) { return cliTUN, nil },
+		NetworkOps:  noopNetworkOps(),
+		CertStore:   store,
+	}, discardingLogger())
+	if err != nil {
+		t.Fatalf("create client: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- c.Run(ctx) }()
+
+	waitForClient(t, route, 1)
+
+	pkt := ipv4Packet("10.0.0.2", "8.8.8.8", 1, []byte("quic-with-fingerprint"))
 	cliTUN.inject(pkt)
 	got := drainWithTimeout(t, srvTUN, 5*time.Second)
 	if !bytes.Equal(got, pkt) {
