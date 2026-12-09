@@ -80,7 +80,8 @@ func orDefault(s, def string) string {
 
 // baseConfig возвращает общую часть TLS-конфигурации.
 // По умолчанию — строго TLS 1.3; версии из vr применяются, если заданы.
-func baseConfig(vr VersionRange) *tls.Config {
+// alpn — список протоколов для NegotiatedProtocol (nil/пусто — без ALPN).
+func baseConfig(vr VersionRange, alpn []string) *tls.Config {
 	minV := vr.Min
 	if minV == 0 {
 		minV = tls.VersionTLS13
@@ -90,7 +91,7 @@ func baseConfig(vr VersionRange) *tls.Config {
 		maxV = tls.VersionTLS13
 	}
 
-	return &tls.Config{
+	cfg := &tls.Config{
 		MinVersion: minV,
 		MaxVersion: maxV,
 		CipherSuites: []uint16{
@@ -99,6 +100,11 @@ func baseConfig(vr VersionRange) *tls.Config {
 			tls.TLS_AES_128_GCM_SHA256,
 		},
 	}
+	if len(alpn) > 0 {
+		// Копия: конфиг может пересобираться, а список приходит из конфига.
+		cfg.NextProtos = append([]string(nil), alpn...)
+	}
+	return cfg
 }
 
 // NewServerTLSConfig creates a server TLS configuration with mTLS enabled.
@@ -130,7 +136,15 @@ func NewClientTLSConfig(certFile, keyFile, caFile, serverName string) (*tls.Conf
 // сертификатов: сертификат, CA и CRL перечитываются с диска при каждом
 // handshake (через CertStore). Возвращает конфиг и хранилище.
 // Опционально задаётся диапазон версий TLS (по умолчанию — TLS 1.3).
+// ALPN не настраивается; используйте NewServerConfigALPN.
 func NewServerConfig(certFile, keyFile, caFile, crlFile string, vr ...VersionRange) (*tls.Config, *CertStore, error) {
+	return NewServerConfigALPN(certFile, keyFile, caFile, crlFile, nil, vr...)
+}
+
+// NewServerConfigALPN — то же, что NewServerConfig, но с ALPN: список
+// alpn попадает и в базовый конфиг, и в конфиг, пересобираемый на каждый
+// handshake (GetConfigForClient). Пустой список — без ALPN.
+func NewServerConfigALPN(certFile, keyFile, caFile, crlFile string, alpn []string, vr ...VersionRange) (*tls.Config, *CertStore, error) {
 	store, err := NewCertStore(certFile, keyFile, caFile, crlFile)
 	if err != nil {
 		return nil, nil, err
@@ -141,13 +155,13 @@ func NewServerConfig(certFile, keyFile, caFile, crlFile string, vr ...VersionRan
 		rangeV = vr[0]
 	}
 
-	config := baseConfig(rangeV)
+	config := baseConfig(rangeV, alpn)
 	// GetConfigForClient пересобирает конфиг на каждый handshake:
 	// ClientCAs (пул доверенных корней для клиентских сертификатов)
 	// формируется из актуального состояния хранилища, поэтому после
 	// ротации CA сервер принимает сертификаты нового CA без перезапуска.
 	config.GetConfigForClient = func(*tls.ClientHelloInfo) (*tls.Config, error) {
-		cfg := baseConfig(rangeV)
+		cfg := baseConfig(rangeV, alpn)
 		cfg.GetCertificate = store.GetCertificate
 		cfg.ClientAuth = tls.RequireAndVerifyClientCert
 		cfg.ClientCAs = store.ClientCAs()
@@ -164,11 +178,16 @@ func NewServerConfig(certFile, keyFile, caFile, crlFile string, vr ...VersionRan
 // серверного сертификата (SAN). Возвращает конфиг и хранилище.
 // Опционально задаётся диапазон версий TLS (по умолчанию — TLS 1.3).
 func NewClientConfig(certFile, keyFile, caFile, serverName string, vr ...VersionRange) (*tls.Config, *CertStore, error) {
+	return NewClientConfigALPN(certFile, keyFile, caFile, serverName, nil, vr...)
+}
+
+// NewClientConfigALPN — то же, что NewClientConfig, но с ALPN.
+func NewClientConfigALPN(certFile, keyFile, caFile, serverName string, alpn []string, vr ...VersionRange) (*tls.Config, *CertStore, error) {
 	store, err := NewCertStore(certFile, keyFile, caFile, "")
 	if err != nil {
 		return nil, nil, err
 	}
-	return ClientTLSConfig(store, serverName, vr...), store, nil
+	return ClientTLSConfigALPN(store, serverName, alpn, vr...), store, nil
 }
 
 // ClientTLSConfig собирает клиентский TLS-конфиг поверх уже созданного
@@ -176,13 +195,19 @@ func NewClientConfig(certFile, keyFile, caFile, serverName string, vr ...Version
 // при каждом dial клиента) без повторного чтения файлов.
 // serverName — ожидаемое имя сервера для hostname-проверки (SAN).
 // Опционально задаётся диапазон версий TLS (по умолчанию — TLS 1.3).
+// ALPN не настраивается; используйте ClientTLSConfigALPN.
 func ClientTLSConfig(store *CertStore, serverName string, vr ...VersionRange) *tls.Config {
+	return ClientTLSConfigALPN(store, serverName, nil, vr...)
+}
+
+// ClientTLSConfigALPN — то же, что ClientTLSConfig, но с ALPN.
+func ClientTLSConfigALPN(store *CertStore, serverName string, alpn []string, vr ...VersionRange) *tls.Config {
 	rangeV := VersionRange{}
 	if len(vr) > 0 {
 		rangeV = vr[0]
 	}
 
-	config := baseConfig(rangeV)
+	config := baseConfig(rangeV, alpn)
 	config.GetClientCertificate = store.GetClientCertificate
 	config.InsecureSkipVerify = true // проверку выполняем сами — см. VerifyPeerCertificate
 	// Отключаем session resumption: VerifyPeerCertificate выполняется только

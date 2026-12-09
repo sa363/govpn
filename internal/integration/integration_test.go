@@ -184,13 +184,14 @@ func discardingLogger() *slog.Logger {
 // transport — режим прослушивания сервера ("tcp", "quic", "dual").
 func startTestServer(t *testing.T, caFile, srvCert, srvKey string, maxClients int, transportMode string) (*server.Server, *router.Router, *mockTUN, string) {
 	t.Helper()
-	return startTestServerOpts(t, caFile, srvCert, srvKey, maxClients, transportMode, nil, nil)
+	return startTestServerOpts(t, caFile, srvCert, srvKey, maxClients, transportMode, nil, nil, nil)
 }
 
 // startTestServerOpts — расширенный вариант startTestServer: при заданной
-// subnet6 сервер выдаёт клиентам IPv6-адреса и маршрутизирует IPv6-пакеты.
+// subnet6 сервер выдаёт клиентам IPv6-адреса и маршрутизирует IPv6-пакеты;
+// alpn задаёт список протоколов ALPN серверного TLS-конфига.
 func startTestServerOpts(t *testing.T, caFile, srvCert, srvKey string, maxClients int,
-	transportMode string, subnet6 *net.IPNet, gateway6 net.IP) (*server.Server, *router.Router, *mockTUN, string) {
+	transportMode string, subnet6 *net.IPNet, gateway6 net.IP, alpn []string) (*server.Server, *router.Router, *mockTUN, string) {
 	t.Helper()
 
 	_, subnet, _ := net.ParseCIDR("10.0.0.0/24")
@@ -202,7 +203,7 @@ func startTestServerOpts(t *testing.T, caFile, srvCert, srvKey string, maxClient
 		t.Fatalf("init auth: %v", err)
 	}
 
-	tlsConfig, err := vtls.NewServerTLSConfig(srvCert, srvKey, caFile)
+	tlsConfig, _, err := vtls.NewServerConfigALPN(srvCert, srvKey, caFile, "", alpn)
 	if err != nil {
 		t.Fatalf("server TLS config: %v", err)
 	}
@@ -435,7 +436,7 @@ func TestClientServerIPv6PacketFlow(t *testing.T) {
 
 	_, subnet6, _ := net.ParseCIDR("fd00:88::/64")
 	_, route, srvTUN, addr := startTestServerOpts(t, caFile, srvCert, srvKey, 10, "dual",
-		subnet6, net.ParseIP("fd00:88::1"))
+		subnet6, net.ParseIP("fd00:88::1"), nil)
 
 	clientTLS, err := vtls.NewClientTLSConfig(cliCert, cliKey, caFile, "127.0.0.1")
 	if err != nil {
@@ -498,6 +499,63 @@ func TestClientServerIPv6PacketFlow(t *testing.T) {
 	got = drainWithTimeout(t, srvTUN, 5*time.Second)
 	if !bytes.Equal(got, pkt4) {
 		t.Fatalf("server TUN got %d bytes for IPv4, want %d", len(got), len(pkt4))
+	}
+
+	cancel()
+	if err := <-runDone; err != nil {
+		t.Fatalf("client run: %v", err)
+	}
+}
+
+// TestClientFingerprintChrome проверяет сквозной поток с отпечатком
+// ClientHello Chrome: при tls.fingerprint режим auto идёт по TCP, mTLS с
+// клиентским сертификатом проходит, пакеты ходят в обе стороны.
+func TestClientFingerprintChrome(t *testing.T) {
+	_, caFile, srvCert, srvKey, cliCert, cliKey := testPKI(t)
+	_, route, srvTUN, addr := startTestServerOpts(t, caFile, srvCert, srvKey, 10, "dual",
+		nil, nil, []string{"h2"})
+
+	clientTLS, store, err := vtls.NewClientConfigALPN(cliCert, cliKey, caFile, "127.0.0.1", []string{"h2"})
+	if err != nil {
+		t.Fatalf("client TLS config: %v", err)
+	}
+
+	cliTUN := newMockTUN("tun0", 1400)
+	c, err := client.New(clientTLS, client.Options{
+		ServerAddr:  addr,
+		LocalAddr:   "10.0.0.2/24",
+		RemoteAddr:  "10.0.0.1",
+		MTU:         1400,
+		Transport:   "auto",
+		DialTimeout: 3 * time.Second,
+		ALPN:        []string{"h2"},
+		Fingerprint: "chrome",
+		TUNFactory:  func() (tunnel.Tunnel, error) { return cliTUN, nil },
+		NetworkOps:  noopNetworkOps(),
+		CertStore:   store,
+	}, discardingLogger())
+	if err != nil {
+		t.Fatalf("create client: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- c.Run(ctx) }()
+
+	waitForClient(t, route, 1)
+
+	pktToServer := ipv4Packet("10.0.0.2", "8.8.8.8", 1, []byte("fingerprint-uplink"))
+	cliTUN.inject(pktToServer)
+	got := drainWithTimeout(t, srvTUN, 5*time.Second)
+	if !bytes.Equal(got, pktToServer) {
+		t.Fatal("server TUN packet mismatch")
+	}
+
+	pktToClient := ipv4Packet("8.8.8.8", "10.0.0.2", 1, []byte("fingerprint-downlink"))
+	srvTUN.inject(pktToClient)
+	got = drainWithTimeout(t, cliTUN, 5*time.Second)
+	if !bytes.Equal(got, pktToClient) {
+		t.Fatal("client TUN packet mismatch")
 	}
 
 	cancel()

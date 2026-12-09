@@ -24,6 +24,12 @@ type ProtocolOptions struct {
 	// (FlagControl). Ошибка возврата обрывает ReadIPPacket.
 	// Может быть nil, если управляющие сообщения не поддерживаются.
 	OnControl func(msgType byte, body []byte) error
+	// KeepAlivePadSize — целевой размер payload keep-alive кадра.
+	// 0 — значение по умолчанию (defaultKeepAlivePadSize), отрицательное —
+	// паддинг отключён. Паддинг скрывает от анализа размеров крошечные
+	// записи keep-alive (иначе получается характерный «пульс» из 8-байтных
+	// кадров раз в интервал).
+	KeepAlivePadSize int
 }
 
 // ProtocolConn wraps a net.Conn with VPN protocol framing.
@@ -68,6 +74,9 @@ func NewProtocolConn(conn net.Conn, opts ProtocolOptions) *ProtocolConn {
 			timeout = opts.KeepAliveInterval * 3
 		}
 		pc.keepAlive = NewKeepAlive(opts.KeepAliveInterval, timeout)
+		if opts.KeepAlivePadSize != 0 {
+			pc.keepAlive.SetPadSize(opts.KeepAlivePadSize)
+		}
 	}
 
 	return pc

@@ -298,3 +298,63 @@ network:
 		t.Fatalf("unexpected error: %v", err)
 	}
 }
+
+// clientConfigWithTLS собирает минимальный конфиг клиента с TLS-секцией.
+func clientConfigWithTLS(t *testing.T, tlsSection string) *Config {
+	t.Helper()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "client.yaml")
+	data := `
+client:
+  server_addr: "vpn.example.com:443"
+  cert_file: "certs/client.crt"
+  key_file: "certs/client.key"
+  ca_file: "certs/ca.crt"
+  local_addr: "10.0.0.2"
+
+network:
+  subnet: "10.0.0.0/24"
+` + tlsSection
+	if err := os.WriteFile(path, []byte(data), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	return cfg
+}
+
+// TestALPNProtos: по умолчанию ALPN = ["h2"] (маскировка), явный список
+// сохраняется, явный пустой отключает ALPN.
+func TestALPNProtos(t *testing.T) {
+	cases := []struct {
+		name string
+		tls  string
+		want []string
+	}{
+		{"default", "", []string{"h2"}},
+		{"explicit", "tls:\n  alpn:\n    - h2\n    - http/1.1\n", []string{"h2", "http/1.1"}},
+		{"disabled", "tls:\n  alpn: []\n", []string{}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := clientConfigWithTLS(t, tc.tls)
+			if got := cfg.ALPNProtos(); !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("ALPNProtos() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestClientFingerprint: tls.fingerprint читается как есть (нормализация —
+// на стороне клиента).
+func TestClientFingerprint(t *testing.T) {
+	if got := clientConfigWithTLS(t, "").ClientFingerprint(); got != "" {
+		t.Fatalf("default fingerprint = %q, want empty", got)
+	}
+	cfg := clientConfigWithTLS(t, "tls:\n  fingerprint: \"Chrome\"\n")
+	if got := cfg.ClientFingerprint(); got != "Chrome" {
+		t.Fatalf("fingerprint = %q, want Chrome", got)
+	}
+}

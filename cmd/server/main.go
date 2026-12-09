@@ -69,7 +69,7 @@ func runServer(ctx context.Context, cfg *config.Config, log *slog.Logger) error 
 		}
 	}
 
-	tlsConfig, certStore, err := tls.NewServerConfig(cfg.Server.CertFile, cfg.Server.KeyFile, cfg.Server.CAFile, crlPath, vr)
+	tlsConfig, certStore, err := tls.NewServerConfigALPN(cfg.Server.CertFile, cfg.Server.KeyFile, cfg.Server.CAFile, crlPath, cfg.ALPNProtos(), vr)
 	if err != nil {
 		return fmt.Errorf("tls config: %w", err)
 	}

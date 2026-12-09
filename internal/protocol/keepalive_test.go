@@ -72,3 +72,47 @@ func TestKeepAliveLoopSendsFrames(t *testing.T) {
 		t.Fatal("no keep-alive frame received within 2s")
 	}
 }
+
+// TestKeepAlivePadding: keep-alive несёт случайный паддинг (размер по
+// умолчанию), SetPadSize(-1) отключает его.
+func TestKeepAlivePadding(t *testing.T) {
+	ka := NewKeepAlive(time.Second, 3*time.Second)
+
+	f1 := ka.GenerateFrame()
+	f2 := ka.GenerateFrame()
+	if len(f1.Payload) != defaultKeepAlivePadSize || len(f2.Payload) != defaultKeepAlivePadSize {
+		t.Fatalf("padding sizes = %d/%d, want %d", len(f1.Payload), len(f2.Payload), defaultKeepAlivePadSize)
+	}
+	if string(f1.Payload) == string(f2.Payload) {
+		t.Fatal("padding must be random, frames are identical")
+	}
+
+	ka.SetPadSize(-1)
+	if got := len(ka.GenerateFrame().Payload); got != 0 {
+		t.Fatalf("padding after disable = %d, want 0", got)
+	}
+}
+
+// TestNextKeepAliveDelay: джиттер укладывается в ±20% от интервала и
+// реально различается между вызовами.
+func TestNextKeepAliveDelay(t *testing.T) {
+	const base = 100 * time.Millisecond
+	seen := make(map[time.Duration]struct{})
+	for i := 0; i < 1000; i++ {
+		d := nextKeepAliveDelay(base, 0.2)
+		if d < 80*time.Millisecond || d > 120*time.Millisecond {
+			t.Fatalf("delay = %v, want within [80ms, 120ms]", d)
+		}
+		seen[d] = struct{}{}
+	}
+	if len(seen) < 10 {
+		t.Fatalf("only %d distinct delays, jitter not applied", len(seen))
+	}
+}
+
+// TestNextKeepAliveDelayDisabled: без джиттера возвращается интервал.
+func TestNextKeepAliveDelayDisabled(t *testing.T) {
+	if got := nextKeepAliveDelay(2*time.Second, 0); got != 2*time.Second {
+		t.Fatalf("delay = %v, want 2s", got)
+	}
+}

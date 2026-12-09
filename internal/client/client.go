@@ -72,6 +72,11 @@ type Options struct {
 	// Используется, чтобы направить IPv6 в туннель, когда сервер выдал
 	// IPv6-адрес.
 	FullTunnel bool
+	// ALPN — протоколы прикладного уровня (tls.alpn). Пусто — без ALPN.
+	ALPN []string
+	// Fingerprint — отпечаток ClientHello uTLS для TCP-транспорта
+	// ("chrome", "firefox", "safari", "random"). Пусто — обычный Go.
+	Fingerprint string
 	// TUNFactory — опциональная фабрика TUN-устройства. Если задана,
 	// используется вместо создания реального TUN-интерфейса
 	// (полезно для тестов и эмуляции).
@@ -211,6 +216,14 @@ func New(tlsConfig *tls.Config, opts Options, log *slog.Logger) (*Client, error)
 	if !validTransport(opts.Transport) {
 		return nil, fmt.Errorf("client: unknown transport %q (want tcp, quic or auto)", opts.Transport)
 	}
+	if opts.Fingerprint != "" {
+		if opts.Transport == "quic" {
+			return nil, errors.New("client: tls.fingerprint is not supported with transport: quic")
+		}
+		if _, err := transport.ClientHelloID(opts.Fingerprint); err != nil {
+			return nil, err
+		}
+	}
 	if log == nil {
 		log = slog.Default()
 	}
@@ -318,6 +331,18 @@ func OptionsFromConfig(cfg *config.Config) (Options, error) {
 		opts.Transport = "auto"
 	}
 	opts.DialTimeout = 10 * time.Second
+
+	// Маскировка TLS: ALPN (по умолчанию h2) и отпечаток ClientHello.
+	opts.ALPN = cfg.ALPNProtos()
+	opts.Fingerprint = strings.ToLower(strings.TrimSpace(cfg.ClientFingerprint()))
+	if opts.Fingerprint != "" {
+		if opts.Transport == "quic" {
+			return opts, errors.New("tls.fingerprint несовместим с transport: quic (QUIC Initial расшифровывается DPI)")
+		}
+		if _, err := transport.ClientHelloID(opts.Fingerprint); err != nil {
+			return opts, err
+		}
+	}
 
 	return opts, nil
 }
@@ -645,7 +670,19 @@ func (c *Client) dial(ctx context.Context) (net.Conn, string, error) {
 	// сразу использует свежие сертификаты и CA.
 	tlsConfig := c.tlsConfig
 	if c.opts.CertStore != nil {
-		tlsConfig = vtls.ClientTLSConfig(c.opts.CertStore, serverHost(c.opts.ServerAddr))
+		tlsConfig = vtls.ClientTLSConfigALPN(c.opts.CertStore, serverHost(c.opts.ServerAddr), c.opts.ALPN)
+	}
+
+	// uTLS (tls.fingerprint) работает только поверх TCP: QUIC Initial
+	// расшифровывается DPI независимо от ClientHello, поэтому при
+	// включённом отпечатке режим auto сразу идёт по TCP.
+	useFingerprint := c.opts.Fingerprint != ""
+
+	dialTCP := func() (net.Conn, error) {
+		if useFingerprint {
+			return transport.DialTCPFingerprint(c.opts.ServerAddr, tlsConfig, timeout, c.opts.Fingerprint)
+		}
+		return transport.DialTCP(c.opts.ServerAddr, tlsConfig, timeout)
 	}
 
 	switch c.opts.Transport {
@@ -657,19 +694,28 @@ func (c *Client) dial(ctx context.Context) (net.Conn, string, error) {
 		return conn, "quic", nil
 
 	case "tcp":
-		conn, err := transport.DialTCP(c.opts.ServerAddr, tlsConfig, timeout)
+		conn, err := dialTCP()
 		if err != nil {
 			return nil, "", fmt.Errorf("tcp dial %s: %w", c.opts.ServerAddr, err)
 		}
 		return conn, "tcp", nil
 
 	default: // "auto": QUIC-first, fallback на TCP.
+		if useFingerprint {
+			c.log.Info("tls fingerprint enabled: QUIC skipped, using TCP",
+				"fingerprint", c.opts.Fingerprint)
+			conn, err := dialTCP()
+			if err != nil {
+				return nil, "", fmt.Errorf("dial %s: %w", c.opts.ServerAddr, err)
+			}
+			return conn, "tcp", nil
+		}
 		conn, err := transport.DialQUIC(ctx, c.opts.ServerAddr, tlsConfig, timeout)
 		if err == nil {
 			return conn, "quic", nil
 		}
 		c.log.Warn("QUIC dial failed, falling back to TCP", "error", err)
-		conn, err = transport.DialTCP(c.opts.ServerAddr, tlsConfig, timeout)
+		conn, err = dialTCP()
 		if err != nil {
 			return nil, "", fmt.Errorf("dial %s: %w", c.opts.ServerAddr, err)
 		}

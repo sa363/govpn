@@ -178,6 +178,9 @@ tls:
   min_version: "1.3"
   max_version: "1.3"
   client_auth: "require_and_verify"  # mTLS
+  # ALPN: по умолчанию ["h2"] — handshake выглядит как обычный HTTP/2.
+  # Явный пустой список отключает ALPN.
+  # alpn: ["h2"]
 
 tunnel:
   mode: "tun"
@@ -246,6 +249,11 @@ client:
 tls:
   min_version: "1.3"
   max_version: "1.3"
+  # ALPN по умолчанию ["h2"]; явный пустой список отключает.
+  # alpn: ["h2"]
+  # Отпечаток ClientHello (uTLS): chrome | firefox | safari | random.
+  # Только TCP: с transport: quic несовместим, auto идёт по TCP.
+  # fingerprint: "chrome"
 
 tunnel:
   mode: "tun"
@@ -277,6 +285,15 @@ IPv6-адрес клиенту назначает сервер (если на с
 туннеле клиент автоматически направляет `::/0` в туннель (`block_ipv6`
 включён по умолчанию), и IPv6 идёт через VPN. Если сервер IPv6 не выдаёт,
 тот же маршрут работает как защита от утечки IPv6.
+
+Маскировка TLS: по умолчанию обе стороны используют ALPN `h2` (handshake
+выглядит как обычный HTTP/2), а keep-alive кадры уходят с паддингом 64
+байта и джиттером интервала ±20% — без характерного «пульса». Опция
+`tls.fingerprint` (`chrome`, `firefox`, `safari`, `random`) подменяет
+ClientHello на браузерный (uTLS) — только для TCP; при `transport: auto`
+QUIC в этом случае не используется. Маскировка не скрывает mTLS с
+приватным CA от активного зондирования и не защищает от блокировки по
+IP:порту.
 
 ## 8. Шаг 6. Запуск и проверка
 

@@ -223,3 +223,50 @@ func TestNewClientRejectsUnknownTransport(t *testing.T) {
 		t.Fatal("expected error for unknown transport, got nil")
 	}
 }
+
+// TestOptionsALPN: по умолчанию ALPN = ["h2"], явный пустой список его
+// отключает.
+func TestOptionsALPN(t *testing.T) {
+	opts, err := OptionsFromConfig(minimalClientConfig())
+	if err != nil {
+		t.Fatalf("OptionsFromConfig: %v", err)
+	}
+	if !reflect.DeepEqual(opts.ALPN, []string{"h2"}) {
+		t.Fatalf("ALPN = %v, want [h2]", opts.ALPN)
+	}
+
+	cfg := minimalClientConfig()
+	cfg.TLS = &config.TLSConfig{ALPN: []string{}}
+	opts, err = OptionsFromConfig(cfg)
+	if err != nil {
+		t.Fatalf("OptionsFromConfig: %v", err)
+	}
+	if len(opts.ALPN) != 0 {
+		t.Fatalf("ALPN = %v, want empty", opts.ALPN)
+	}
+}
+
+// TestOptionsFingerprint: отпечаток нормализуется, проверяется на
+// известность и несовместимость с QUIC.
+func TestOptionsFingerprint(t *testing.T) {
+	cfg := minimalClientConfig()
+	cfg.TLS = &config.TLSConfig{Fingerprint: " Chrome "}
+	opts, err := OptionsFromConfig(cfg)
+	if err != nil {
+		t.Fatalf("OptionsFromConfig: %v", err)
+	}
+	if opts.Fingerprint != "chrome" {
+		t.Fatalf("fingerprint = %q, want chrome", opts.Fingerprint)
+	}
+
+	cfg.Client.Transport = "quic"
+	if _, err := OptionsFromConfig(cfg); err == nil {
+		t.Fatal("expected error for fingerprint with transport: quic")
+	}
+
+	cfg = minimalClientConfig()
+	cfg.TLS = &config.TLSConfig{Fingerprint: "netscape"}
+	if _, err := OptionsFromConfig(cfg); err == nil {
+		t.Fatal("expected error for unknown fingerprint")
+	}
+}

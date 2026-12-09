@@ -6,6 +6,7 @@ import (
 	"crypto/x509"
 	"net"
 	"path/filepath"
+	"reflect"
 	"testing"
 
 	"vpn/pkg/crypto"
@@ -129,4 +130,65 @@ func TestGenerateServerCertSAN(t *testing.T) {
 			t.Fatalf("expected no IPAddresses for DNS host, got %v", cert.IPAddresses)
 		}
 	})
+}
+
+// TestBaseConfigALPN: ALPN попадает в NextProtos; nil — без ALPN.
+func TestBaseConfigALPN(t *testing.T) {
+	cfg := baseConfig(VersionRange{}, []string{"h2"})
+	if !reflect.DeepEqual(cfg.NextProtos, []string{"h2"}) {
+		t.Fatalf("NextProtos = %v, want [h2]", cfg.NextProtos)
+	}
+	if cfg := baseConfig(VersionRange{}, nil); len(cfg.NextProtos) != 0 {
+		t.Fatalf("NextProtos = %v, want empty", cfg.NextProtos)
+	}
+}
+
+// TestClientTLSConfigALPN: клиентский конфиг несёт ALPN.
+func TestClientTLSConfigALPN(t *testing.T) {
+	store, _ := hostnameFixture(t, "vpn.example.com")
+	cfg := ClientTLSConfigALPN(store, "vpn.example.com", []string{"h2", "http/1.1"})
+	if !reflect.DeepEqual(cfg.NextProtos, []string{"h2", "http/1.1"}) {
+		t.Fatalf("NextProtos = %v, want [h2 http/1.1]", cfg.NextProtos)
+	}
+}
+
+// TestServerConfigALPN: ALPN есть и в базовом конфиге, и в конфиге,
+// пересобираемом на каждый handshake (GetConfigForClient), вместе с mTLS.
+func TestServerConfigALPN(t *testing.T) {
+	dir := t.TempDir()
+
+	ca, caKey, err := crypto.GenerateCA("ALPN Test CA")
+	if err != nil {
+		t.Fatalf("generate CA: %v", err)
+	}
+	caFile := filepath.Join(dir, "ca.crt")
+	writePEM(t, caFile, "CERTIFICATE", ca.Raw)
+
+	srv, err := crypto.GenerateServerCert(ca, caKey, "vpn.example.com")
+	if err != nil {
+		t.Fatalf("generate server cert: %v", err)
+	}
+	srvCert := filepath.Join(dir, "server.crt")
+	srvKey := filepath.Join(dir, "server.key")
+	writePEM(t, srvCert, "CERTIFICATE", srv.Certificate[0])
+	writeECKeyPEM(t, srvKey, srv.PrivateKey.(*ecdsa.PrivateKey))
+
+	cfg, _, err := NewServerConfigALPN(srvCert, srvKey, caFile, "", []string{"h2"})
+	if err != nil {
+		t.Fatalf("NewServerConfigALPN: %v", err)
+	}
+	if !reflect.DeepEqual(cfg.NextProtos, []string{"h2"}) {
+		t.Fatalf("NextProtos = %v, want [h2]", cfg.NextProtos)
+	}
+
+	sub, err := cfg.GetConfigForClient(nil)
+	if err != nil {
+		t.Fatalf("GetConfigForClient: %v", err)
+	}
+	if !reflect.DeepEqual(sub.NextProtos, []string{"h2"}) {
+		t.Fatalf("sub NextProtos = %v, want [h2]", sub.NextProtos)
+	}
+	if sub.ClientAuth != tls.RequireAndVerifyClientCert {
+		t.Fatalf("ClientAuth = %v, want RequireAndVerifyClientCert", sub.ClientAuth)
+	}
 }

@@ -84,6 +84,38 @@ type TLSConfig struct {
 	KeyFile      string   `yaml:"key_file,omitempty"`
 	CAFile       string   `yaml:"ca_file,omitempty"`
 	ClientAuth   string   `yaml:"client_auth,omitempty"`
+	// ALPN — протоколы прикладного уровня (TLS и QUIC). По умолчанию
+	// ["h2"]: снаружи handshake выглядит как обычный HTTP/2-клиент.
+	// Явный пустой список (`alpn: []`) отключает ALPN.
+	ALPN []string `yaml:"alpn,omitempty"`
+	// Fingerprint — отпечаток ClientHello (uTLS) для TCP-транспорта:
+	// "chrome", "firefox", "safari" или "random". Пусто — стандартный
+	// ClientHello Go. Используется только клиентом; с transport: quic
+	// несовместим (QUIC Initial всё равно расшифровывается DPI).
+	Fingerprint string `yaml:"fingerprint,omitempty"`
+}
+
+// DefaultALPN — протоколы ALPN по умолчанию. Снаружи handshake выглядит
+// как обычный HTTP/2: DPI не видит «TLS без ALPN» — типичный признак
+// самодельного VPN. Отключается явным `tls.alpn: []`.
+var DefaultALPN = []string{"h2"}
+
+// ALPNProtos возвращает список ALPN с учётом значения по умолчанию:
+// секция tls отсутствует или ключ alpn не задан → DefaultALPN;
+// явный пустой список → без ALPN.
+func (c *Config) ALPNProtos() []string {
+	if c == nil || c.TLS == nil || c.TLS.ALPN == nil {
+		return DefaultALPN
+	}
+	return c.TLS.ALPN
+}
+
+// ClientFingerprint возвращает выбранный отпечаток ClientHello (uTLS).
+func (c *Config) ClientFingerprint() string {
+	if c == nil || c.TLS == nil {
+		return ""
+	}
+	return c.TLS.Fingerprint
 }
 
 // TunnelConfig holds TUN/TAP interface settings.

@@ -91,7 +91,7 @@ func TestBaseConfigVersionRange(t *testing.T) {
 	}
 	for _, tt := range tests {
 		t.Run(tt.name, func(t *testing.T) {
-			cfg := baseConfig(tt.vr)
+			cfg := baseConfig(tt.vr, nil)
 			if cfg.MinVersion != tt.wantMin {
 				t.Errorf("MinVersion = %d, want %d", cfg.MinVersion, tt.wantMin)
 			}

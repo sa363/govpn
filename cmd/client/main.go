@@ -88,7 +88,7 @@ func runClient(ctx context.Context, cfg *config.Config, log *slog.Logger, ipcEna
 		}
 	}
 
-	tlsConfig, certStore, err := tls.NewClientConfig(cfg.Client.CertFile, cfg.Client.KeyFile, cfg.Client.CAFile, serverName, vr)
+	tlsConfig, certStore, err := tls.NewClientConfigALPN(cfg.Client.CertFile, cfg.Client.KeyFile, cfg.Client.CAFile, serverName, cfg.ALPNProtos(), vr)
 	if err != nil {
 		return fmt.Errorf("tls config: %w", err)
 	}
@@ -108,7 +108,9 @@ func runClient(ctx context.Context, cfg *config.Config, log *slog.Logger, ipcEna
 	log.Info("SSL VPN client starting",
 		"server", opts.ServerAddr,
 		"local", opts.LocalAddr,
-		"remote", opts.RemoteAddr)
+		"remote", opts.RemoteAddr,
+		"alpn", opts.ALPN,
+		"fingerprint", opts.Fingerprint)
 
 	// IPC-сервер запускается до Run: tray успевает запросить статус
 	// сразу после старта демона. Закрывается при ctx.Done.
