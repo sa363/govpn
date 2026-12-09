@@ -38,6 +38,22 @@ func srcMatches(pkt []byte, expected string) bool {
 	return src != "" && src == expected
 }
 
+// srcAllowed возвращает true, если источник пакета совпадает с одним из
+// разрешённых адресов клиента (IPv4 или IPv6). Используется анти-спуфингом:
+// клиенту с двумя адресами разрешены пакеты и от IPv4-, и от IPv6-адреса.
+func srcAllowed(pkt []byte, allowed ...string) bool {
+	src := ipSrc(pkt)
+	if src == "" {
+		return false
+	}
+	for _, a := range allowed {
+		if src == a {
+			return true
+		}
+	}
+	return false
+}
+
 // releaseIP интерфейс позволяет освободить назначенный клиенту IP-адрес.
 type releaseIP interface {
 	Release(user *auth.User)
@@ -99,7 +115,7 @@ func (s *Server) handleConn(accepted transport.Accepted) {
 	}
 	s.mu.Unlock()
 
-	cc := &clientConn{id: user.ID, ip: user.IP}
+	cc := &clientConn{id: user.ID, ip: user.IP, certNotAfter: cert.NotAfter}
 	pc := protocol.NewProtocolConn(conn, protocol.ProtocolOptions{
 		EnableCompression: true,
 		KeepAliveInterval: defaultKeepAliveInterval,
@@ -121,6 +137,7 @@ func (s *Server) handleConn(accepted transport.Accepted) {
 	client := &router.Client{
 		ID:          user.ID,
 		IP:          user.IP,
+		IP6:         user.IP6,
 		Subnet:      user.Subnet,
 		Writer:      qw,
 		ConnectedAt: user.ConnectedAt,
@@ -131,6 +148,9 @@ func (s *Server) handleConn(accepted transport.Accepted) {
 		return
 	}
 	defer s.router.Unregister(user.IP)
+	if user.IP6 != nil {
+		defer s.router.Unregister(user.IP6)
+	}
 
 	s.mu.Lock()
 	s.clients[user.ID] = cc
@@ -155,7 +175,13 @@ func (s *Server) handleConn(accepted transport.Accepted) {
 	s.log.Info("client connected",
 		"id", user.ID,
 		"ip", user.IP.String(),
+		"ip6", ipString(user.IP6),
 		"remote", conn.RemoteAddr().String())
+
+	// Если клиент пришёл с сертификатом, срок которого подходит к концу,
+	// сразу выдаём ему новый лист: иначе после следующего переподключения
+	// (через час/день) handshake упадёт на истёкшем сертификате.
+	s.renewClientCertOnConnect(cc)
 
 	// Отправка keep-alive кадров, чтобы соединение переживало
 	// NAT/firewall и вовремя обнаруживались мёртвые клиенты.
@@ -171,11 +197,16 @@ func (s *Server) handleConn(accepted transport.Accepted) {
 			break
 		}
 		// Анти-спуфинг: пакет должен исходить от назначенного клиенту
-		// адреса. Иначе клиент мог бы подделывать чужой source и
-		// атаковать других клиентов или хосты подсети с чужим адресом.
-		if !srcMatches(packet, user.IP.String()) {
+		// адреса (IPv4 или IPv6). Иначе клиент мог бы подделывать чужой
+		// source и атаковать других клиентов или хосты подсети с чужим
+		// адресом.
+		allowed := []string{user.IP.String()}
+		if user.IP6 != nil {
+			allowed = append(allowed, user.IP6.String())
+		}
+		if !srcAllowed(packet, allowed...) {
 			s.log.Warn("dropping packet with spoofed source",
-				"cn", user.ID, "src", ipSrc(packet), "expected", user.IP.String())
+				"cn", user.ID, "src", ipSrc(packet), "expected", allowed)
 			continue
 		}
 		if s.log.Enabled(context.Background(), slog.LevelDebug) {
@@ -221,19 +252,25 @@ func (s *Server) removeClient(id string) {
 	delete(s.clients, id)
 }
 
-// sendAssignIP сообщает клиенту назначенный ему IP-адрес и маску подсети
-// управляющим кадром MsgAssignIP. Вызывается сразу после аутентификации,
-// до входа в цикл передачи пакетов.
+// sendAssignIP сообщает клиенту назначенные ему адреса (IPv4 и, если
+// настроен, IPv6) и маску подсети управляющим кадром MsgAssignIP.
+// Вызывается сразу после аутентификации, до входа в цикл передачи пакетов.
 func (s *Server) sendAssignIP(pc *protocol.ProtocolConn, user *auth.User) error {
 	ones, _ := user.Subnet.Mask.Size()
-	body, err := protocol.MarshalAssignIP(&protocol.AssignIPBody{
+	body := &protocol.AssignIPBody{
 		IP:   user.IP.String(),
 		Mask: ones,
-	})
+	}
+	if user.IP6 != nil {
+		ones6, _ := user.Subnet6.Mask.Size()
+		body.IP6 = user.IP6.String()
+		body.Mask6 = ones6
+	}
+	data, err := protocol.MarshalAssignIP(body)
 	if err != nil {
 		return err
 	}
-	frame, err := protocol.NewControlFrame(protocol.MsgAssignIP, body)
+	frame, err := protocol.NewControlFrame(protocol.MsgAssignIP, data)
 	if err != nil {
 		return err
 	}

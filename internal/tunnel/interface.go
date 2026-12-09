@@ -54,6 +54,17 @@ func ConfigureInterface(name string, config *InterfaceConfig) error {
 		}
 	}
 
+	// Assign IPv6 address if specified (dual-stack tunnel).
+	if config.Address6 != "" {
+		addr6, err := netlink.ParseAddr(config.Address6)
+		if err != nil {
+			return &ErrTUNConfigureFailed{Name: name, Err: fmt.Errorf("parse address6 %q: %w", config.Address6, err)}
+		}
+		if err := netlink.AddrAdd(link, addr6); err != nil && !isAddrExists(err) {
+			return &ErrTUNConfigureFailed{Name: name, Err: fmt.Errorf("add address6 %q: %w", config.Address6, err)}
+		}
+	}
+
 	// Адрес VPN-сервера исключаем из туннеля хост-маршрутом через
 	// физический шлюз: иначе default-маршрут через туннель «съедает»
 	// трафик к самому серверу и соединение рвётся (route loop).
@@ -63,9 +74,10 @@ func ConfigureInterface(name string, config *InterfaceConfig) error {
 		}
 	}
 
-	// Защита от утечки IPv6: маршрут ::/0 через туннель (приоритет 5).
-	// Туннель IPv4-only, поэтому v6-пакеты гасятся на сервере, а не уходят
-	// мимо VPN. Маршрут привязан к интерфейсу и исчезает при его удалении.
+	// Защита от утечки IPv6 / маршрут IPv6 в туннель: ::/0 через
+	// туннельный интерфейс (приоритет 5). Если сервер выдал IPv6-адрес,
+	// трафик идёт в туннель и далее через NAT66; если нет — пакеты
+	// гасятся на сервере и не уходят мимо VPN.
 	if config.BlockIPv6 {
 		if err := blockIPv6(name); err != nil {
 			return &ErrTUNConfigureFailed{Name: name, Err: err}
@@ -124,8 +136,9 @@ func ConfigureInterface(name string, config *InterfaceConfig) error {
 const ipv6BlockPriority = 5
 
 // blockIPv6 добавляет маршрут ::/0 через туннельный интерфейс: исходящий
-// IPv6 уходит в туннель (и гасится на сервере — v6-клиентов в v4-подсети
-// нет), а не мимо VPN (утечка при full-tunnel). Идемпотентна: при уже
+// IPv6 уходит в туннель. Если сервер выдал IPv6-адрес, трафик идёт через
+// NAT66; если IPv6 в туннеле нет — пакеты гасятся на сервере и не уходят
+// мимо VPN (защита от утечки при full-tunnel). Идемпотентна: при уже
 // существующем маршруте — замена. Маршрут привязан к интерфейсу и
 // автоматически исчезает при его удалении.
 func blockIPv6(tunName string) error {
@@ -210,6 +223,40 @@ func SetInterfaceAddress(name, addr string) error {
 	return nil
 }
 
+// SetInterfaceAddress6 заменяет глобальные IPv6-адреса интерфейса:
+// удаляет текущие (кроме link-local, который нужен для NDP) и назначает
+// новый (addr — "ip/prefix"). Применяется клиентом после получения
+// назначенного сервером IPv6-адреса (MsgAssignIP).
+func SetInterfaceAddress6(name, addr string) error {
+	link, err := netlink.LinkByName(name)
+	if err != nil {
+		return &ErrTUNConfigureFailed{Name: name, Err: fmt.Errorf("find link: %w", err)}
+	}
+
+	addrs, err := netlinkAddrList(link, netlink.FAMILY_V6)
+	if err != nil {
+		return &ErrTUNConfigureFailed{Name: name, Err: fmt.Errorf("list ipv6 addresses: %w", err)}
+	}
+	for i := range addrs {
+		// Link-local (fe80::/10) не трогаем: используется для NDP.
+		if addrs[i].IP.IsLinkLocalUnicast() {
+			continue
+		}
+		if err := netlinkAddrDel(link, &addrs[i]); err != nil && !isAddrExists(err) {
+			return &ErrTUNConfigureFailed{Name: name, Err: fmt.Errorf("delete ipv6 address %s: %w", addrs[i].String(), err)}
+		}
+	}
+
+	parsed, err := netlink.ParseAddr(addr)
+	if err != nil {
+		return &ErrTUNConfigureFailed{Name: name, Err: fmt.Errorf("parse address6 %q: %w", addr, err)}
+	}
+	if err := netlinkAddrAdd(link, parsed); err != nil && !isAddrExists(err) {
+		return &ErrTUNConfigureFailed{Name: name, Err: fmt.Errorf("add address6 %q: %w", addr, err)}
+	}
+	return nil
+}
+
 // ReapplyRoutes восстанавливает маршруты интерфейса после смены адреса.
 // На Linux — no-op: смена адреса через netlink (AddrDel/AddrAdd) не удаляет
 // маршруты через интерфейс (они привязаны к индексу интерфейса, а не к
@@ -287,25 +334,23 @@ func RemoveRoutes(name string, config *InterfaceConfig) error {
 	return nil
 }
 
-// removeHostFromTunnel удаляет хост-маршрут /32 к адресу VPN-сервера.
-// Идемпотентна: отсутствующий маршрут — не ошибка; если default-маршрут
-// найти нельзя, маршрут не добавлялся — тоже не ошибка.
+// removeHostFromTunnel удаляет хост-маршрут к адресу VPN-сервера
+// (/32 для IPv4, /128 для IPv6). Идемпотентна: отсутствующий маршрут —
+// не ошибка; если default-маршрут найти нельзя, маршрут не добавлялся —
+// тоже не ошибка.
 func removeHostFromTunnel(tunName, host string) error {
 	ip := net.ParseIP(host)
 	if ip == nil {
 		return fmt.Errorf("invalid server host %q", host)
 	}
-	if ip.To4() == nil {
-		return nil
-	}
+	family, maskBits := routeFamily(ip)
 
-	routes, err := netlinkRouteList(nil, netlink.FAMILY_V4)
+	routes, err := netlinkRouteList(nil, family)
 	if err != nil {
 		return fmt.Errorf("list routes: %w", err)
 	}
 	for _, r := range routes {
-		// Ищем маршрут по умолчанию (Dst == nil для 0.0.0.0/0).
-		if r.Dst != nil && !r.Dst.IP.Equal(net.IPv4zero) {
+		if !isDefaultRoute(r) {
 			continue
 		}
 		link, err := netlinkLinkByIndex(r.LinkIndex)
@@ -318,7 +363,7 @@ func removeHostFromTunnel(tunName, host string) error {
 		}
 
 		hostRoute := &netlink.Route{
-			Dst:       &net.IPNet{IP: ip, Mask: net.CIDRMask(32, 32)},
+			Dst:       &net.IPNet{IP: ip, Mask: net.CIDRMask(maskBits, maskBits)},
 			LinkIndex: r.LinkIndex,
 		}
 		if r.Gw != nil {
@@ -347,29 +392,25 @@ func isRouteMissing(err error) bool {
 		containsErrMsg(err, "network unreachable")
 }
 
-// excludeHostFromTunnel добавляет хост-маршрут /32 к адресу VPN-сервера
-// через физический интерфейс (интерфейс маршрута по умолчанию, не
-// туннельный). Без этого default-маршрут через туннель «съедает» трафик
-// к самому серверу, и соединение рвётся (route loop).
-//
-// IPv6-адреса пропускаются: туннель IPv4-only, трафик к v6-серверу и так
-// не попадает в туннель — исключение не требуется.
+// excludeHostFromTunnel добавляет хост-маршрут (/32 для IPv4, /128 для
+// IPv6) к адресу VPN-сервера через физический интерфейс (интерфейс
+// маршрута по умолчанию, не туннельный). Без этого default-маршрут через
+// туннель «съедает» трафик к самому серверу, и соединение рвётся
+// (route loop). Поддерживаются IPv4 и IPv6: при IPv6-транспорте и
+// маршруте ::/0 в туннель исключение обязательно.
 func excludeHostFromTunnel(tunName, host string) error {
 	ip := net.ParseIP(host)
 	if ip == nil {
 		return fmt.Errorf("invalid server host %q", host)
 	}
-	if ip.To4() == nil {
-		return nil
-	}
+	family, maskBits := routeFamily(ip)
 
-	routes, err := netlinkRouteList(nil, netlink.FAMILY_V4)
+	routes, err := netlinkRouteList(nil, family)
 	if err != nil {
 		return fmt.Errorf("list routes: %w", err)
 	}
 	for _, r := range routes {
-		// Ищем маршрут по умолчанию (Dst == nil для 0.0.0.0/0).
-		if r.Dst != nil && !r.Dst.IP.Equal(net.IPv4zero) {
+		if !isDefaultRoute(r) {
 			continue
 		}
 		link, err := netlinkLinkByIndex(r.LinkIndex)
@@ -382,7 +423,7 @@ func excludeHostFromTunnel(tunName, host string) error {
 		}
 
 		hostRoute := &netlink.Route{
-			Dst:       &net.IPNet{IP: ip, Mask: net.CIDRMask(32, 32)},
+			Dst:       &net.IPNet{IP: ip, Mask: net.CIDRMask(maskBits, maskBits)},
 			LinkIndex: r.LinkIndex,
 		}
 		if r.Gw != nil {
@@ -397,6 +438,26 @@ func excludeHostFromTunnel(tunName, host string) error {
 		return nil
 	}
 	return fmt.Errorf("no default route found to exclude server host %s", host)
+}
+
+// routeFamily возвращает семейство netlink-маршрутов и длину маски
+// хост-маршрута для адреса (32 для IPv4, 128 для IPv6).
+func routeFamily(ip net.IP) (family int, maskBits int) {
+	if ip.To4() != nil {
+		return netlink.FAMILY_V4, 32
+	}
+	return netlink.FAMILY_V6, 128
+}
+
+// isDefaultRoute сообщает, является ли маршрут маршрутом по умолчанию
+// (0.0.0.0/0 или ::/0). netlink представляет default как Dst == nil либо
+// как сеть с нулевой маской.
+func isDefaultRoute(r netlink.Route) bool {
+	if r.Dst == nil {
+		return true
+	}
+	ones, _ := r.Dst.Mask.Size()
+	return ones == 0 && r.Dst.IP.IsUnspecified()
 }
 
 // isRouteExists returns true if the error indicates the route already exists.

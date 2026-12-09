@@ -32,6 +32,15 @@ jobs:
         env:
           GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
 
+  docker:
+    # Сборка образа сервера: проверяет Dockerfile и .dockerignore.
+    name: Docker image (build)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Build server image
+        run: docker build -f deploy/docker/Dockerfile -t govpn-server:ci .
+
   windows:
     # Клиент под Windows: сборка, статический анализ и тесты.
     # Полноценный E2E-прогон с Wintun недоступен на GitHub runner

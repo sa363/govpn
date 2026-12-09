@@ -30,22 +30,52 @@ const (
 
 // AssignIPBody — полезная нагрузка MsgAssignIP.
 type AssignIPBody struct {
-	// IP — адрес, назначенный клиенту внутри VPN-подсети.
+	// IP — адрес, назначенный клиенту внутри VPN-подсети (IPv4).
 	IP string `json:"ip"`
-	// Mask — длина префикса VPN-подсети (например 24 для 10.0.0.0/24).
+	// Mask — длина префикса IPv4-подсети (например 24 для 10.0.0.0/24).
 	Mask int `json:"mask"`
+	// IP6 — IPv6-адрес, назначенный клиенту. Пустое значение означает,
+	// что IPv6 в туннеле не используется (сервер без network.subnet6):
+	// старые клиенты такое поле просто игнорируют.
+	IP6 string `json:"ip6,omitempty"`
+	// Mask6 — длина префикса IPv6-подсети (например 64). Значима только
+	// при непустом IP6.
+	Mask6 int `json:"mask6,omitempty"`
+}
+
+// validateAssignIP проверяет корректность назначенных адресов.
+// IPv4-часть обязательна (обратная совместимость), IPv6-часть — опциональна.
+func validateAssignIP(b *AssignIPBody) error {
+	if b == nil {
+		return errors.New("protocol: nil AssignIPBody")
+	}
+	ip := net.ParseIP(b.IP)
+	if ip == nil {
+		return fmt.Errorf("protocol: invalid assigned IP %q", b.IP)
+	}
+	if ip.To4() == nil {
+		return fmt.Errorf("protocol: assigned IP %q is not IPv4", b.IP)
+	}
+	if b.Mask < 0 || b.Mask > 32 {
+		return fmt.Errorf("protocol: invalid mask %d (want 0-32)", b.Mask)
+	}
+	if b.IP6 == "" {
+		return nil
+	}
+	ip6 := net.ParseIP(b.IP6)
+	if ip6 == nil || ip6.To4() != nil {
+		return fmt.Errorf("protocol: invalid assigned IPv6 %q", b.IP6)
+	}
+	if b.Mask6 < 1 || b.Mask6 > 128 {
+		return fmt.Errorf("protocol: invalid IPv6 mask %d (want 1-128)", b.Mask6)
+	}
+	return nil
 }
 
 // MarshalAssignIP сериализует тело назначенного адреса.
 func MarshalAssignIP(b *AssignIPBody) ([]byte, error) {
-	if b == nil {
-		return nil, errors.New("protocol: nil AssignIPBody")
-	}
-	if net.ParseIP(b.IP) == nil {
-		return nil, fmt.Errorf("protocol: invalid assigned IP %q", b.IP)
-	}
-	if b.Mask < 0 || b.Mask > 32 {
-		return nil, fmt.Errorf("protocol: invalid mask %d (want 0-32)", b.Mask)
+	if err := validateAssignIP(b); err != nil {
+		return nil, err
 	}
 	return json.Marshal(b)
 }
@@ -56,11 +86,8 @@ func UnmarshalAssignIP(data []byte) (*AssignIPBody, error) {
 	if err := json.Unmarshal(data, &b); err != nil {
 		return nil, err
 	}
-	if net.ParseIP(b.IP) == nil {
-		return nil, fmt.Errorf("protocol: invalid assigned IP %q", b.IP)
-	}
-	if b.Mask < 0 || b.Mask > 32 {
-		return nil, fmt.Errorf("protocol: invalid mask %d (want 0-32)", b.Mask)
+	if err := validateAssignIP(&b); err != nil {
+		return nil, err
 	}
 	return &b, nil
 }

@@ -1,0 +1,31 @@
+# Пример docker compose для VPN-сервера.
+# Скопируйте в docker-compose.yml и поправьте пути/порт:
+#   cp deploy/docker/docker-compose.example.yml deploy/docker/docker-compose.yml
+#   docker compose -f deploy/docker/docker-compose.yml up -d --build
+#
+# Требуется Linux-хост с /dev/net/tun. host network обязателен: сервер
+# создаёт TUN, настраивает iptables и должен видеть реальные интерфейсы.
+services:
+  vpn-server:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    image: govpn-server:latest
+    container_name: vpn-server
+    restart: unless-stopped
+    network_mode: host
+    cap_add:
+      - NET_ADMIN
+      - NET_RAW
+    devices:
+      - /dev/net/tun:/dev/net/tun
+    volumes:
+      # Конфиг и PKI. Каталог монтируется на запись: сервер сам продлевает
+      # сертификаты (temp-файл → fsync → rename).
+      - /etc/vpn:/etc/vpn
+    environment:
+      VPN_CONFIG: /etc/vpn/server.yaml
+    logging:
+      driver: journald
+      options:
+        tag: vpn-server

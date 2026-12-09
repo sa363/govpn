@@ -4,6 +4,7 @@
 //
 //	go run ./scripts/genclient alice
 //	go run ./scripts/genclient alice -cert certs/alice.crt -key certs/alice.key
+//	go run ./scripts/genclient alice -validity 720h   # срок действия (по умолчанию 30 дней)
 package main
 
 import (
@@ -44,6 +45,7 @@ func main() {
 	caKeyPath := flag.String("ca-key", "certs/ca.key", "ключ корневого CA")
 	certPath := flag.String("cert", "", "путь для сохранения клиентского сертификата (по умолчанию certs/<id>.crt)")
 	keyPath := flag.String("key", "", "путь для сохранения клиентского ключа (по умолчанию certs/<id>.key)")
+	validity := flag.Duration("validity", crypto.DefaultClientLeafValidity, "срок действия клиентского сертификата (например, 720h)")
 	flag.Parse()
 
 	args := flag.Args()
@@ -70,7 +72,7 @@ func main() {
 		fatal("load CA", err)
 	}
 
-	cert, err := crypto.GenerateClientCert(caCert, caKey, clientID)
+	cert, err := crypto.GenerateClientCertValidity(caCert, caKey, clientID, *validity)
 	if err != nil {
 		fatal("generate client certificate", err)
 	}

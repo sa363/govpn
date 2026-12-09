@@ -17,14 +17,16 @@ import (
 
 // CertAuthenticator проверяет клиентские сертификаты по корневому CA
 // и списку отозванных сертификатов (CRL), а также выделяет клиентам
-// IP-адреса из пула VPN-подсети.
+// IP-адреса из пулов VPN-подсетей (IPv4 и, если настроен, IPv6).
 type CertAuthenticator struct {
 	caFile  string
 	ca      *x509.Certificate
 	crlPath string
 	crl     *tls.CRL
 	pool    *IPPool
-	mu      sync.Mutex
+	// pool6 — пул IPv6-адресов; nil, если IPv6 в туннеле не используется.
+	pool6 *IPPool
+	mu    sync.Mutex
 	// crlModTime — время модификации файла CRL при последнем чтении.
 	// Позволяет перечитывать CRL «вживую» (по изменению mtime), не дожидаясь
 	// полной ротации сертификатов.
@@ -34,9 +36,22 @@ type CertAuthenticator struct {
 // NewCertAuthenticator создаёт аутентификатор на основе корневого CA.
 // caFile указывает на PEM-файл корневого сертификата, crlPath — на файл CRL.
 // Если файла CRL ещё нет, создаётся пустой список.
+// Туннель получает только IPv4-пул; для IPv6 используйте
+// NewCertAuthenticatorWithIPv6.
 func NewCertAuthenticator(caFile, crlPath string, subnet *net.IPNet, gateway net.IP) (*CertAuthenticator, error) {
+	return NewCertAuthenticatorWithIPv6(caFile, crlPath, subnet, gateway, nil, nil)
+}
+
+// NewCertAuthenticatorWithIPv6 создаёт аутентификатор с IPv4- и
+// (опционально) IPv6-пулом. subnet6 == nil означает, что IPv6 в туннеле
+// не используется и клиентам выдаётся только IPv4.
+func NewCertAuthenticatorWithIPv6(caFile, crlPath string,
+	subnet *net.IPNet, gateway net.IP, subnet6 *net.IPNet, gateway6 net.IP) (*CertAuthenticator, error) {
 	if subnet == nil {
 		return nil, errors.New("auth: subnet is nil")
+	}
+	if subnet6 != nil && gateway6 == nil {
+		return nil, errors.New("auth: ipv6 gateway is nil")
 	}
 
 	caPEM, err := os.ReadFile(caFile)
@@ -54,14 +69,18 @@ func NewCertAuthenticator(caFile, crlPath string, subnet *net.IPNet, gateway net
 		return nil, err
 	}
 
-	return &CertAuthenticator{
+	a := &CertAuthenticator{
 		caFile:     caFile,
 		ca:         ca,
 		crlPath:    crlPath,
 		crl:        crl,
 		crlModTime: crlModTime,
 		pool:       NewIPPool(subnet, gateway),
-	}, nil
+	}
+	if subnet6 != nil {
+		a.pool6 = NewIPPool(subnet6, gateway6)
+	}
+	return a, nil
 }
 
 // Authenticate проверяет сертификат клиента и выделяет ему IP-адрес.
@@ -95,19 +114,35 @@ func (a *CertAuthenticator) Authenticate(cert *x509.Certificate) (*User, error) 
 		return nil, fmt.Errorf("auth: certificate %s is revoked", cert.SerialNumber)
 	}
 
-	// Выделяем IP-адрес из пула.
+	// Выделяем IPv4-адрес из пула.
 	ip, err := a.pool.Acquire()
 	if err != nil {
 		return nil, err
 	}
 
-	return &User{
+	// IPv6-адрес выделяем из отдельного пула; при неудаче освобождаем
+	// IPv4-адрес, чтобы не «утекал» при исчерпании v6-пула.
+	var ip6 net.IP
+	if a.pool6 != nil {
+		ip6, err = a.pool6.Acquire()
+		if err != nil {
+			a.pool.Release(ip)
+			return nil, err
+		}
+	}
+
+	user := &User{
 		ID:           cert.Subject.CommonName,
 		SerialNumber: cert.SerialNumber,
 		IP:           ip,
 		Subnet:       a.pool.subnet,
+		IP6:          ip6,
 		ConnectedAt:  now,
-	}, nil
+	}
+	if a.pool6 != nil {
+		user.Subnet6 = a.pool6.subnet
+	}
+	return user, nil
 }
 
 // Revoke добавляет серийный номер в CRL и сохраняет список на диск.
@@ -121,11 +156,15 @@ func (a *CertAuthenticator) Revoke(certSerial []byte) error {
 	return tls.SaveCRL(a.crl, a.crlPath)
 }
 
-// Release освобождает IP-адрес, назначенный пользователю.
+// Release освобождает адреса, назначенные пользователю.
 // Используется сервером при отключении клиента.
 func (a *CertAuthenticator) Release(user *User) {
-	if user != nil {
-		a.pool.Release(user.IP)
+	if user == nil {
+		return
+	}
+	a.pool.Release(user.IP)
+	if a.pool6 != nil {
+		a.pool6.Release(user.IP6)
 	}
 }
 

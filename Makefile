@@ -2,10 +2,12 @@
 
 GO      ?= go
 BIN_DIR ?= bin
+IMAGE   ?= govpn-server:latest
 
 .PHONY: all build build-server build-client build-client-windows build-client-mipsle \
         build-client-mips \
         build-tray-windows \
+        docker-build docker-run \
         wintun-dll \
         test vet-windows vet fmt check \
         hooks gitleaks \
@@ -60,14 +62,30 @@ build-tray-windows:
 	GOOS=windows GOARCH=amd64 CGO_ENABLED=0 $(GO) build -trimpath \
 		-ldflags "-H=windowsgui" -o $(BIN_DIR)/vpn-tray.exe ./cmd/tray
 
+## Сборка образа VPN-сервера (Docker, см. deploy/docker/README.md)
+docker-build:
+	docker build -f deploy/docker/Dockerfile -t $(IMAGE) .
+
+## Запуск контейнера на Linux-хосте (host network + TUN + net-admin).
+## Конфиг и PKI — /etc/vpn; форвардинг — sysctl на хосте (deploy/docker/90-vpn.conf).
+docker-run:
+	docker run --rm -d --name vpn-server \
+		--network host \
+		--device /dev/net/tun:/dev/net/tun \
+		--cap-add NET_ADMIN --cap-add NET_RAW \
+		-v /etc/vpn:/etc/vpn \
+		-e VPN_CONFIG=/etc/vpn/server.yaml \
+		$(IMAGE)
+
 ## Официальный wintun.dll (0.14.1) рядом с vpn-client.exe
 ## Требует curl и unzip. Запускать после build-client-windows.
+## Раскладка архива wintun.net: wintun/bin/amd64/wintun.dll
 wintun-dll:
 	@mkdir -p $(BIN_DIR)
 	@curl -fsSL https://www.wintun.net/builds/wintun-0.14.1.zip -o $(BIN_DIR)/wintun-0.14.1.zip
 	@cd $(BIN_DIR) && unzip -o -q wintun-0.14.1.zip && \
-		cp wintun-0.14.1/amd64/wintun.dll ./wintun.dll && \
-		rm -rf wintun-0.14.1 wintun-0.14.1.zip
+		cp wintun/bin/amd64/wintun.dll ./wintun.dll && \
+		rm -rf wintun wintun-0.14.1.zip
 	@echo "OK: $(BIN_DIR)/wintun.dll (amd64)"
 
 ## Тесты

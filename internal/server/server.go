@@ -46,6 +46,10 @@ type Server struct {
 	// reconnectDelay — пауза между рассылкой сертификатов и командой
 	// переподключения (переопределяется в тестах).
 	reconnectDelay time.Duration
+	// renewBefore — за сколько до истечения срока продлевать листовые
+	// сертификаты. 0 — вычислить из LeafValidity (треть срока);
+	// переопределяется в тестах.
+	renewBefore time.Duration
 
 	listeners []transport.Listener // tcp/quic/dual — по числу активных транспортов
 	clients   map[string]*clientConn
@@ -61,6 +65,11 @@ type clientConn struct {
 	id string
 	ip net.IP
 	pc *protocol.ProtocolConn
+
+	// certNotAfter — срок действия клиентского сертификата, с которым
+	// установлено соединение. По нему сервер решает, пора ли прислать
+	// клиенту новый лист (самопродление до истечения 24-часового срока).
+	certNotAfter time.Time
 
 	// ackMu защищает ackedIter — порядковый номер последнего
 	// подтверждённого обновления сертификатов (MsgCertAck).
@@ -107,6 +116,16 @@ func New(cfg *config.ServerConfig, tlsConfig *tls.Config, tun tunnel.Tunnel,
 // и запускает фоновые циклы обработки.
 // Не блокируется. Для остановки используйте Close.
 func (s *Server) Start() error {
+	// Продлеваем листовые сертификаты до истечения срока ещё до приёма
+	// клиентов: после долгого простоя server.crt мог истечь, и handshake
+	// новых клиентов был бы невозможен до первого тика watcher.
+	if s.store != nil && s.cfg.CertWatchInterval > 0 {
+		if s.cfg.CAKeyFile == "" {
+			s.log.Warn("ca_key_file is not configured: automatic certificate renewal is disabled")
+		}
+		s.autoRenewCerts()
+	}
+
 	lns, err := s.openListeners()
 	if err != nil {
 		return err
@@ -281,6 +300,15 @@ func (s *Server) readTUN() {
 			s.log.Debug("route deliver", "len", n, "ver", pktVersion(buf[:n]), "dst", ipDst(buf[:n]))
 		}
 	}
+}
+
+// ipString возвращает строковое представление адреса; пустая строка для nil
+// (в логах отсутствие IPv6-адреса должно быть явным, а не "[]").
+func ipString(ip net.IP) string {
+	if ip == nil {
+		return ""
+	}
+	return ip.String()
 }
 
 // pktVersion возвращает версию IP-пакета (4, 6 или 0 для нераспознанного).

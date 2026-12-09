@@ -6,6 +6,9 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+	"time"
+
+	"vpn/pkg/crypto"
 )
 
 // TestLoadRoutesShorthand проверяет краткую строковую форму маршрутов.
@@ -168,9 +171,8 @@ network:
 func boolPtr(b bool) *bool { return &b }
 
 // TestLoadServerRotationDefaults проверяет значения по умолчанию для
-// автоматической ротации сертификатов: cert_watch_interval, ca_key_file
-// и cert_push включаются, чтобы листовые сертификаты (24ч) обновлялись
-// до истечения срока.
+// автоматического продления: cert_watch_interval, ca_key_file, cert_push
+// и отдельный срок клиентских листов (30 дней).
 func TestLoadServerRotationDefaults(t *testing.T) {
 	dir := t.TempDir()
 	path := filepath.Join(dir, "server.yaml")
@@ -197,6 +199,47 @@ server:
 	}
 	if !cfg.Server.CertPushEnabled() {
 		t.Fatal("CertPushEnabled() = false, want true (default enabled with ca_key_file)")
+	}
+	if cfg.Server.ClientLeafValidity != crypto.DefaultClientLeafValidity {
+		t.Fatalf("ClientLeafValidity = %v, want %v (default)", cfg.Server.ClientLeafValidity, crypto.DefaultClientLeafValidity)
+	}
+}
+
+// TestLoadClientLeafValidity проверяет client_leaf_validity: он не зависит
+// от leaf_validity (срок серверного листа), а без явного значения действует
+// 30-дневный срок — клиент может быть офлайн дольше серверного листа.
+func TestLoadClientLeafValidity(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		key  string
+		want time.Duration
+	}{
+		{name: "default", key: "", want: crypto.DefaultClientLeafValidity},
+		{name: "independent from leaf_validity", key: "  leaf_validity: \"2h\"\n", want: crypto.DefaultClientLeafValidity},
+		{name: "explicit client", key: "  client_leaf_validity: \"720h\"\n", want: 720 * time.Hour},
+		{name: "both explicit", key: "  leaf_validity: \"2h\"\n  client_leaf_validity: \"720h\"\n", want: 720 * time.Hour},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "server.yaml")
+			cfgData := `
+server:
+  listen_addr: ":8443"
+  cert_file: "certs/server.crt"
+  key_file: "certs/server.key"
+  ca_file: "certs/ca.crt"
+` + tt.key
+			if err := os.WriteFile(path, []byte(cfgData), 0o600); err != nil {
+				t.Fatalf("write config: %v", err)
+			}
+			cfg, err := Load(path)
+			if err != nil {
+				t.Fatalf("Load: %v", err)
+			}
+			if cfg.Server.ClientLeafValidity != tt.want {
+				t.Fatalf("ClientLeafValidity = %v, want %v", cfg.Server.ClientLeafValidity, tt.want)
+			}
+		})
 	}
 }
 

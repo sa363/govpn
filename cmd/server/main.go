@@ -75,7 +75,7 @@ func runServer(ctx context.Context, cfg *config.Config, log *slog.Logger) error 
 	}
 
 	// Параметры сети и TUN-интерфейса.
-	subnet, gateway, err := parseNetwork(cfg.Network)
+	subnet, gateway, subnet6, gateway6, err := parseNetwork(cfg.Network)
 	if err != nil {
 		return err
 	}
@@ -87,12 +87,17 @@ func runServer(ctx context.Context, cfg *config.Config, log *slog.Logger) error 
 		return fmt.Errorf("create TUN device: %w", err)
 	}
 
-	// Настройка интерфейса: адрес шлюза + MTU. Имя интерфейса выбирает
-	// ядро (первый свободный tunN) — берём фактическое из устройства.
-	if err := tunnel.ConfigureInterface(tunDev.Name(), &tunnel.InterfaceConfig{
+	// Настройка интерфейса: адреса шлюза (IPv4 и, если настроен, IPv6)
+	// + MTU. Имя интерфейса выбирает ядро (первый свободный tunN) —
+	// берём фактическое из устройства.
+	ifaceCfg := &tunnel.InterfaceConfig{
 		Address: (&net.IPNet{IP: gateway, Mask: subnet.Mask}).String(),
 		MTU:     mtu,
-	}); err != nil {
+	}
+	if subnet6 != nil {
+		ifaceCfg.Address6 = (&net.IPNet{IP: gateway6, Mask: subnet6.Mask}).String()
+	}
+	if err := tunnel.ConfigureInterface(tunDev.Name(), ifaceCfg); err != nil {
 		_ = tunDev.Close()
 		return fmt.Errorf("configure TUN interface: %w", err)
 	}
@@ -106,22 +111,40 @@ func runServer(ctx context.Context, cfg *config.Config, log *slog.Logger) error 
 		} else {
 			log.Info("NAT enabled for VPN subnet", "subnet", cfg.Network.Subnet, "interface", natIface)
 		}
+		if subnet6 != nil {
+			if err := tunnel.EnableNAT6(cfg.Network.Subnet6, natIface); err != nil {
+				log.Warn("IPv6 NAT enabled in config but could not be applied; clients will not reach IPv6 internet",
+					"error", err)
+			} else {
+				log.Info("NAT66 enabled for VPN IPv6 subnet",
+					"subnet", cfg.Network.Subnet6, "interface", natIface)
+			}
+		}
 	}
 
 	// Firewall: запрет доступа VPN-клиентов к выбранным сетям (опционально).
+	// Правила ставятся отдельно для IPv4- и IPv6-подсети; из списка deny
+	// каждая семья берёт только свои сети.
 	if cfg.Network != nil && len(cfg.Network.FirewallDeny) > 0 {
-		if err := tunnel.ConfigureFirewall(cfg.Network.Subnet, cfg.Network.FirewallDeny); err != nil {
-			log.Warn("firewall_deny configured but could not be applied",
-				"error", err)
-		} else {
-			log.Info("firewall rules applied for VPN subnet",
-				"subnet", cfg.Network.Subnet,
-				"deny", cfg.Network.FirewallDeny)
+		subnets := []string{cfg.Network.Subnet}
+		if subnet6 != nil {
+			subnets = append(subnets, cfg.Network.Subnet6)
+		}
+		for _, s := range subnets {
+			if err := tunnel.ConfigureFirewall(s, cfg.Network.FirewallDeny); err != nil {
+				log.Warn("firewall_deny configured but could not be applied",
+					"subnet", s, "error", err)
+			} else {
+				log.Info("firewall rules applied for VPN subnet",
+					"subnet", s,
+					"deny", cfg.Network.FirewallDeny)
+			}
 		}
 	}
 
 	// Аутентификатор по сертификатам CA + CRL.
-	authenticator, err := auth.NewCertAuthenticator(cfg.Server.CAFile, crlPath, subnet, gateway)
+	authenticator, err := auth.NewCertAuthenticatorWithIPv6(
+		cfg.Server.CAFile, crlPath, subnet, gateway, subnet6, gateway6)
 	if err != nil {
 		_ = tunDev.Close()
 		return fmt.Errorf("init auth: %w", err)
@@ -129,6 +152,9 @@ func runServer(ctx context.Context, cfg *config.Config, log *slog.Logger) error 
 
 	// Маршрутизатор между клиентами.
 	route := router.NewRouter(subnet)
+	if subnet6 != nil {
+		route.AddSubnet(subnet6)
+	}
 
 	// VPN-сервер.
 	srv, err := server.New(cfg.Server, tlsConfig, tunDev, authenticator, route, log)
@@ -146,7 +172,9 @@ func runServer(ctx context.Context, cfg *config.Config, log *slog.Logger) error 
 	log.Info("SSL VPN server started",
 		"tun", tunDev.Name(),
 		"subnet", subnet.String(),
-		"gateway", gateway.String())
+		"gateway", gateway.String(),
+		"subnet6", ipNetString(subnet6),
+		"gateway6", ipAddrString(gateway6))
 
 	// Ротация сертификатов по SIGUSR1 (полезно после обновления
 	// ca.crt/server.crt на диске, когда cert_watch_interval выключен).
@@ -170,27 +198,64 @@ func runServer(ctx context.Context, cfg *config.Config, log *slog.Logger) error 
 	return srv.Close()
 }
 
-// parseNetwork разбирает подсеть и адрес шлюза из конфигурации.
-func parseNetwork(nc *config.NetworkConfig) (*net.IPNet, net.IP, error) {
+// parseNetwork разбирает IPv4- и (опционально) IPv6-подсети и адреса
+// шлюзов из конфигурации. subnet6/gateway6 равны nil, если IPv6-подсеть
+// не задана; задавать их нужно одновременно.
+func parseNetwork(nc *config.NetworkConfig) (subnet *net.IPNet, gateway net.IP, subnet6 *net.IPNet, gateway6 net.IP, err error) {
 	if nc == nil || nc.Subnet == "" || nc.Gateway == "" {
-		return nil, nil, fmt.Errorf("network config requires subnet and gateway")
+		return nil, nil, nil, nil, fmt.Errorf("network config requires subnet and gateway")
 	}
 
-	_, subnet, err := net.ParseCIDR(nc.Subnet)
+	_, subnet, err = net.ParseCIDR(nc.Subnet)
 	if err != nil {
-		return nil, nil, fmt.Errorf("parse subnet %q: %w", nc.Subnet, err)
+		return nil, nil, nil, nil, fmt.Errorf("parse subnet %q: %w", nc.Subnet, err)
 	}
 
-	gateway := net.ParseIP(nc.Gateway)
+	gateway = net.ParseIP(nc.Gateway)
 	if gateway == nil {
-		return nil, nil, fmt.Errorf("parse gateway %q: invalid IP", nc.Gateway)
+		return nil, nil, nil, nil, fmt.Errorf("parse gateway %q: invalid IP", nc.Gateway)
 	}
 
 	if !subnet.Contains(gateway) {
-		return nil, nil, fmt.Errorf("gateway %s is outside subnet %s", gateway, subnet)
+		return nil, nil, nil, nil, fmt.Errorf("gateway %s is outside subnet %s", gateway, subnet)
 	}
 
-	return subnet, gateway, nil
+	if nc.Subnet6 == "" && nc.Gateway6 == "" {
+		return subnet, gateway, nil, nil, nil
+	}
+	if nc.Subnet6 == "" || nc.Gateway6 == "" {
+		return nil, nil, nil, nil, fmt.Errorf("network subnet6 and gateway6 must be set together")
+	}
+
+	_, subnet6, err = net.ParseCIDR(nc.Subnet6)
+	if err != nil {
+		return nil, nil, nil, nil, fmt.Errorf("parse subnet6 %q: %w", nc.Subnet6, err)
+	}
+	gateway6 = net.ParseIP(nc.Gateway6)
+	if gateway6 == nil || gateway6.To4() != nil {
+		return nil, nil, nil, nil, fmt.Errorf("parse gateway6 %q: invalid IPv6 address", nc.Gateway6)
+	}
+	if !subnet6.Contains(gateway6) {
+		return nil, nil, nil, nil, fmt.Errorf("gateway6 %s is outside subnet6 %s", nc.Gateway6, subnet6)
+	}
+
+	return subnet, gateway, subnet6, gateway6, nil
+}
+
+// ipNetString возвращает подсеть строкой; пустая строка для nil.
+func ipNetString(n *net.IPNet) string {
+	if n == nil {
+		return ""
+	}
+	return n.String()
+}
+
+// ipAddrString возвращает адрес строкой; пустая строка для nil.
+func ipAddrString(ip net.IP) string {
+	if ip == nil {
+		return ""
+	}
+	return ip.String()
 }
 
 // tunSettings возвращает MTU с приоритетом tunnel-секции.

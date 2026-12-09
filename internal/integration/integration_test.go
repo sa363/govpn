@@ -184,11 +184,20 @@ func discardingLogger() *slog.Logger {
 // transport — режим прослушивания сервера ("tcp", "quic", "dual").
 func startTestServer(t *testing.T, caFile, srvCert, srvKey string, maxClients int, transportMode string) (*server.Server, *router.Router, *mockTUN, string) {
 	t.Helper()
+	return startTestServerOpts(t, caFile, srvCert, srvKey, maxClients, transportMode, nil, nil)
+}
+
+// startTestServerOpts — расширенный вариант startTestServer: при заданной
+// subnet6 сервер выдаёт клиентам IPv6-адреса и маршрутизирует IPv6-пакеты.
+func startTestServerOpts(t *testing.T, caFile, srvCert, srvKey string, maxClients int,
+	transportMode string, subnet6 *net.IPNet, gateway6 net.IP) (*server.Server, *router.Router, *mockTUN, string) {
+	t.Helper()
 
 	_, subnet, _ := net.ParseCIDR("10.0.0.0/24")
 	gateway := net.ParseIP("10.0.0.1")
 
-	authenticator, err := auth.NewCertAuthenticator(caFile, filepath.Join(filepath.Dir(caFile), "crl.json"), subnet, gateway)
+	authenticator, err := auth.NewCertAuthenticatorWithIPv6(caFile, filepath.Join(filepath.Dir(caFile), "crl.json"),
+		subnet, gateway, subnet6, gateway6)
 	if err != nil {
 		t.Fatalf("init auth: %v", err)
 	}
@@ -199,6 +208,9 @@ func startTestServer(t *testing.T, caFile, srvCert, srvKey string, maxClients in
 	}
 
 	route := router.NewRouter(subnet)
+	if subnet6 != nil {
+		route.AddSubnet(subnet6)
+	}
 	srvTUN := newMockTUN("vpn0", 1400)
 
 	cfg := &config.ServerConfig{
@@ -387,4 +399,109 @@ func waitForClient(t *testing.T, route *router.Router, want int) {
 		time.Sleep(10 * time.Millisecond)
 	}
 	t.Fatalf("timed out waiting for %d client(s), have %d", want, route.ClientCount())
+}
+
+// noopNetworkOps — подмена сетевых операций клиента: интеграционные тесты
+// не должны менять адреса и маршруты реальной машины.
+func noopNetworkOps() *client.NetworkOps {
+	noop := func(string, string) error { return nil }
+	noopRoutes := func(string, *tunnel.InterfaceConfig) error { return nil }
+	return &client.NetworkOps{
+		SetAddr:       noop,
+		SetAddr6:      noop,
+		ReapplyRoutes: noopRoutes,
+		RemoveRoutes:  noopRoutes,
+	}
+}
+
+// ipv6Packet собирает минимальный IPv6-пакет с заданными src/dst.
+func ipv6Packet(src, dst string, payload []byte) []byte {
+	pkt := make([]byte, 40+len(payload))
+	pkt[0] = 0x60 // version 6
+	binary.BigEndian.PutUint16(pkt[4:6], uint16(len(payload)))
+	pkt[6] = 17 // next header: UDP
+	pkt[7] = 64 // hop limit
+	copy(pkt[8:24], net.ParseIP(src).To16())
+	copy(pkt[24:40], net.ParseIP(dst).To16())
+	copy(pkt[40:], payload)
+	return pkt
+}
+
+// TestClientServerIPv6PacketFlow проверяет dual-stack туннель: сервер
+// выдаёт IPv6-адрес, IPv6-пакеты ходят в обе стороны, IPv4 продолжает
+// работать в том же соединении.
+func TestClientServerIPv6PacketFlow(t *testing.T) {
+	_, caFile, srvCert, srvKey, cliCert, cliKey := testPKI(t)
+
+	_, subnet6, _ := net.ParseCIDR("fd00:88::/64")
+	_, route, srvTUN, addr := startTestServerOpts(t, caFile, srvCert, srvKey, 10, "dual",
+		subnet6, net.ParseIP("fd00:88::1"))
+
+	clientTLS, err := vtls.NewClientTLSConfig(cliCert, cliKey, caFile, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("client TLS config: %v", err)
+	}
+
+	cliTUN := newMockTUN("tun0", 1400)
+	c, err := client.New(clientTLS, client.Options{
+		ServerAddr:  addr,
+		LocalAddr:   "10.0.0.2/24",
+		RemoteAddr:  "10.0.0.1",
+		MTU:         1400,
+		Transport:   "auto",
+		DialTimeout: 3 * time.Second,
+		TUNFactory:  func() (tunnel.Tunnel, error) { return cliTUN, nil },
+		NetworkOps:  noopNetworkOps(),
+	}, discardingLogger())
+	if err != nil {
+		t.Fatalf("create client: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- c.Run(ctx) }()
+
+	waitForClient(t, route, 1)
+
+	// Клиент получает IPv6-адрес асинхронно (MsgAssignIP). Отправляем
+	// пакет, пока он не дойдёт: до применения адреса клиент его отбрасывает.
+	payload := []byte("v6-payload-client-to-server")
+	pktToServer := ipv6Packet("fd00:88::2", "2001:db8::1", payload)
+	var got []byte
+	deadline := time.Now().Add(5 * time.Second)
+	for got == nil {
+		cliTUN.inject(pktToServer)
+		select {
+		case got = <-srvTUN.egress:
+		case <-time.After(100 * time.Millisecond):
+			if time.Now().After(deadline) {
+				t.Fatal("timed out waiting for IPv6 packet on server TUN")
+			}
+		}
+	}
+	if !bytes.Equal(got, pktToServer) {
+		t.Fatalf("server TUN got %d bytes, want %d", len(got), len(pktToServer))
+	}
+
+	// Сервер → клиент: пакет из интернета к выданному IPv6-адресу.
+	payload = []byte("v6-reply-from-internet")
+	pktToClient := ipv6Packet("2001:db8::1", "fd00:88::2", payload)
+	srvTUN.inject(pktToClient)
+	got = drainWithTimeout(t, cliTUN, 5*time.Second)
+	if !bytes.Equal(got, pktToClient) {
+		t.Fatalf("client TUN got %d bytes, want %d", len(got), len(pktToClient))
+	}
+
+	// IPv4 в том же соединении по-прежнему работает.
+	pkt4 := ipv4Packet("10.0.0.2", "8.8.8.8", 1, []byte("v4-payload"))
+	cliTUN.inject(pkt4)
+	got = drainWithTimeout(t, srvTUN, 5*time.Second)
+	if !bytes.Equal(got, pkt4) {
+		t.Fatalf("server TUN got %d bytes for IPv4, want %d", len(got), len(pkt4))
+	}
+
+	cancel()
+	if err := <-runDone; err != nil {
+		t.Fatalf("client run: %v", err)
+	}
 }

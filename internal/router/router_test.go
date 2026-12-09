@@ -216,3 +216,65 @@ func TestRouterIPv4MappedKey(t *testing.T) {
 		t.Fatal("Lookup via IPv4-mapped address missed")
 	}
 }
+
+// TestRouterIPv6 проверяет доставку IPv6-пакетов клиенту с IPv6-адресом
+// (для этого в маршрутизатор добавляется IPv6-подсеть).
+func TestRouterIPv6(t *testing.T) {
+	_, sub4, _ := net.ParseCIDR("10.0.0.0/24")
+	_, sub6, _ := net.ParseCIDR("fd00:88::/64")
+
+	r := NewRouter(sub4)
+	r.AddSubnet(sub6)
+
+	writer := &fakeWriter{}
+	client := &Client{
+		ID:     "client1",
+		IP:     net.ParseIP("10.0.0.2"),
+		IP6:    net.ParseIP("fd00:88::2"),
+		Subnet: sub4,
+		Writer: writer,
+	}
+	if err := r.Register(client); err != nil {
+		t.Fatalf("Register: %v", err)
+	}
+
+	pkt6 := ipv6Packet(net.ParseIP("2001:db8::1"), net.ParseIP("fd00:88::2"))
+	if err := r.Route(pkt6); err != nil {
+		t.Fatalf("Route IPv6: %v", err)
+	}
+	// Оба адреса клиента зарегистрированы: IPv4 тоже доставляется.
+	pkt4 := ipv4Packet(net.ParseIP("10.0.0.1"), net.ParseIP("10.0.0.2"))
+	if err := r.Route(pkt4); err != nil {
+		t.Fatalf("Route IPv4: %v", err)
+	}
+	if len(writer.packets) != 2 {
+		t.Fatalf("delivered = %d, want 2", len(writer.packets))
+	}
+
+	// Пакет в IPv6-подсеть неизвестному клиенту — ErrNoRoute.
+	unknown := ipv6Packet(net.ParseIP("2001:db8::1"), net.ParseIP("fd00:88::9"))
+	if err := r.Route(unknown); !errors.Is(err, ErrNoRoute) {
+		t.Fatalf("expected ErrNoRoute for unknown v6 client, got %v", err)
+	}
+
+	// IPv6 вне подсети — ErrNoRoute (не утекает в интернет-маршрут).
+	outside := ipv6Packet(net.ParseIP("2001:db8::1"), net.ParseIP("2001:db8::2"))
+	if err := r.Route(outside); !errors.Is(err, ErrNoRoute) {
+		t.Fatalf("expected ErrNoRoute outside subnets, got %v", err)
+	}
+
+	// Повторная регистрация IPv6-адреса конфликтует.
+	if err := r.Register(&Client{
+		ID: "client2", IP: net.ParseIP("10.0.0.3"), IP6: net.ParseIP("fd00:88::2"),
+		Writer: &fakeWriter{},
+	}); err == nil {
+		t.Fatal("expected conflict for duplicate IPv6 address")
+	}
+
+	// Снятие с регистрации по обоим адресам освобождает таблицу.
+	r.Unregister(client.IP)
+	r.Unregister(client.IP6)
+	if r.ClientCount() != 0 {
+		t.Fatalf("client count = %d, want 0", r.ClientCount())
+	}
+}

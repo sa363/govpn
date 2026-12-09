@@ -44,6 +44,12 @@ func ConfigureInterface(name string, config *InterfaceConfig) error {
 			return &ErrTUNConfigureFailed{Name: name, Err: err}
 		}
 	}
+	// 1.1. IPv6-адрес (dual-stack туннель), если задан.
+	if config.Address6 != "" {
+		if err := setAddress6(name, config.Address6); err != nil {
+			return &ErrTUNConfigureFailed{Name: name, Err: err}
+		}
+	}
 
 	// 2. MTU интерфейса.
 	if config.MTU > 0 {
@@ -62,6 +68,16 @@ func ConfigureInterface(name string, config *InterfaceConfig) error {
 		fmt.Sprintf("metric=%d", interfaceMetric),
 		"store=active"); err != nil {
 		return &ErrTUNConfigureFailed{Name: name, Err: err}
+	}
+
+	// 2.2. Метрика IPv6-части интерфейса — при dual-stack туннеле, чтобы
+	// маршрут ::/0 через туннель выигрывал у физического.
+	if config.Address6 != "" {
+		if err := runCmd("netsh", "interface", "ipv6", "set", "subinterface", name,
+			fmt.Sprintf("metric=%d", interfaceMetric),
+			"store=active"); err != nil {
+			return &ErrTUNConfigureFailed{Name: name, Err: err}
+		}
 	}
 
 	// 2.5–3. Маршрутная часть конфигурации: исключение адреса сервера из
@@ -89,9 +105,10 @@ func applyRoutes(name string, idx int, config *InterfaceConfig) error {
 		}
 	}
 
-	// Защита от утечки IPv6: ::/0 через туннельный интерфейс
-	// (метрика 5). Туннель IPv4-only — v6 гасится на сервере, а не уходит
-	// мимо VPN. Маршрут исчезает при удалении адаптера (WintunCloseAdapter).
+	// Защита от утечки IPv6 / маршрут IPv6 в туннель: ::/0 через
+	// туннельный интерфейс (метрика 5). Если сервер выдал IPv6-адрес,
+	// трафик идёт в туннель и далее через NAT66; если нет — гасится на
+	// сервере. Маршрут исчезает при удалении адаптера (WintunCloseAdapter).
 	if config.BlockIPv6 {
 		if err := blockIPv6(idx); err != nil {
 			return err
@@ -126,6 +143,56 @@ func SetInterfaceAddress(name, addr string) error {
 		return &ErrTUNConfigureFailed{Name: name, Err: err}
 	}
 	return nil
+}
+
+// SetInterfaceAddress6 заменяет IPv6-адрес интерфейса на Windows: старый
+// адрес удаляется, новый добавляется (идемпотентно — отсутствие старого
+// адреса не считается ошибкой). Применяется клиентом после получения
+// назначенного сервером IPv6-адреса (MsgAssignIP).
+//
+// ВАЖНО: netsh-операции с адресами могут пересоздавать конфигурацию
+// интерфейса; после смены адреса клиент восстанавливает маршруты вызовом
+// ReapplyRoutes.
+func SetInterfaceAddress6(name, addr string) error {
+	if err := setAddress6(name, addr); err != nil {
+		return &ErrTUNConfigureFailed{Name: name, Err: err}
+	}
+	return nil
+}
+
+// setAddress6 назначает IPv6-адрес интерфейсу: старый глобальный адрес
+// удаляется (link-local остаётся), новый добавляется.
+func setAddress6(name, addr string) error {
+	ip, ipNet, err := net.ParseCIDR(addr)
+	if err != nil {
+		return fmt.Errorf("parse address6 %q: %w", addr, err)
+	}
+	ones, _ := ipNet.Mask.Size()
+	prefix := fmt.Sprintf("%s/%d", ip.String(), ones)
+
+	// Удаляем прежние глобальные адреса (link-local не трогаем): иначе на
+	// интерфейсе остались бы два адреса, и ядро могло бы выбрать прежний
+	// как source (сервер отбросит пакеты как spoofed).
+	removeGlobalIPv6Addresses(name)
+
+	if err := runCmd("netsh", "interface", "ipv6", "add", "address",
+		fmt.Sprintf("name=%s", name), fmt.Sprintf("address=%s", prefix)); err != nil {
+		return fmt.Errorf("add ipv6 address %s: %w", prefix, err)
+	}
+	return nil
+}
+
+// removeGlobalIPv6Addresses удаляет глобальные IPv6-адреса интерфейса.
+// Link-local (fe80::/10) сохраняется — он нужен для NDP. Ошибки
+// игнорируются: удалять может быть нечего.
+func removeGlobalIPv6Addresses(name string) {
+	esc := strings.ReplaceAll(name, "'", "''")
+	script := fmt.Sprintf(
+		"Get-NetIPAddress -InterfaceAlias '%s' -AddressFamily IPv6 -ErrorAction SilentlyContinue | "+
+			"Where-Object { -not $_.IPAddress.StartsWith('fe80') } | "+
+			"ForEach-Object { Remove-NetIPAddress -InterfaceAlias '%s' -IPAddress $_.IPAddress -Confirm:$false -ErrorAction SilentlyContinue }",
+		esc, esc)
+	_ = exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", script).Run()
 }
 
 // ReapplyRoutes восстанавливает маршруты интерфейса после смены адреса
@@ -190,7 +257,7 @@ func RemoveRoutes(name string, config *InterfaceConfig) error {
 
 	// Host-маршрут к серверу (через физический интерфейс).
 	if config.ServerHost != "" {
-		if err := delHostFromTunnel(config.ServerHost); err != nil {
+		if err := delHostFromTunnel(name, config.ServerHost); err != nil {
 			return &ErrTUNConfigureFailed{Name: name, Err: err}
 		}
 	}
@@ -200,9 +267,12 @@ func RemoveRoutes(name string, config *InterfaceConfig) error {
 // delRoute удаляет маршрут через туннельный интерфейс. Идемпотентна:
 // отсутствующий маршрут (route not found) не считается ошибкой.
 func delRoute(idx int, route Route) error {
-	_, ipNet, err := net.ParseCIDR(route.Destination)
+	ip, ipNet, err := net.ParseCIDR(route.Destination)
 	if err != nil {
 		return fmt.Errorf("parse destination %q: %w", route.Destination, err)
+	}
+	if ip.To4() == nil {
+		return delRoute6(idx, ipNet)
 	}
 	dest := ipNet.IP.String()
 	mask := net.IP(ipNet.Mask).String()
@@ -237,21 +307,97 @@ func delBlockIPv6(idx int) error {
 	return nil
 }
 
-// delHostFromTunnel удаляет хост-маршрут /32 к адресу VPN-сервера.
-// Идемпотентна: отсутствующий маршрут — не ошибка. IPv6-адреса
-// пропускаются (см. excludeHostFromTunnel).
-func delHostFromTunnel(host string) error {
+// delHostFromTunnel удаляет хост-маршрут к адресу VPN-сервера (/32 для
+// IPv4, /128 для IPv6). Идемпотентна: отсутствующий маршрут — не ошибка.
+func delHostFromTunnel(tunName, host string) error {
 	ip := net.ParseIP(host)
 	if ip == nil {
 		return fmt.Errorf("invalid server host %q", host)
 	}
 	if ip.To4() == nil {
+		// Для IPv6 интерфейс маршрута ищем по физическому default; если
+		// его нет — маршрут не добавлялся, удалять нечего.
+		tunIdx, err := interfaceIndex(tunName)
+		if err != nil {
+			return nil
+		}
+		ifIdx, _, err := ipv6PhysicalDefault(tunIdx)
+		if err != nil {
+			return nil
+		}
+		derr := runCmd("netsh", "interface", "ipv6", "delete", "route",
+			fmt.Sprintf("prefix=%s/128", ip.String()),
+			fmt.Sprintf("interface=%d", ifIdx))
+		if derr != nil && !isRouteNotFound(derr) {
+			return fmt.Errorf("delete host route for server %s: %w", host, derr)
+		}
 		return nil
 	}
 	if err := runCmd("route", "delete", ip.String(), "mask", "255.255.255.255"); err != nil && !isRouteNotFound(err) {
 		return fmt.Errorf("delete host route for server %s: %w", host, err)
 	}
 	return nil
+}
+
+// excludeHost6 добавляет хост-маршрут /128 к IPv6-адресу VPN-сервера
+// через физический интерфейс маршрута по умолчанию.
+func excludeHost6(tunName string, ip net.IP) error {
+	tunIdx, err := interfaceIndex(tunName)
+	if err != nil {
+		return err
+	}
+	ifIdx, nextHop, err := ipv6PhysicalDefault(tunIdx)
+	if err != nil {
+		return err
+	}
+
+	args := []string{"interface", "ipv6", "add", "route",
+		fmt.Sprintf("prefix=%s/128", ip.String()),
+		fmt.Sprintf("interface=%d", ifIdx),
+		"metric=5"}
+	if nextHop != "" {
+		args = append(args, fmt.Sprintf("nexthop=%s", nextHop))
+	}
+	if err := runCmd("netsh", args...); err != nil {
+		args[2] = "set" // маршрут уже существует — заменяем
+		if serr := runCmd("netsh", args...); serr != nil {
+			return fmt.Errorf("add host route for server %s via interface %d: %w", ip, ifIdx, serr)
+		}
+	}
+	return nil
+}
+
+// ipv6PhysicalDefault находит физический маршрут по умолчанию IPv6
+// (индекс интерфейса не равен tunIdx) и возвращает его интерфейс и
+// next hop ("" для on-link маршрута). Используется PowerShell
+// Get-NetRoute: разбор `netsh interface ipv6 show route` зависит от локали.
+func ipv6PhysicalDefault(tunIdx int) (int, string, error) {
+	script := fmt.Sprintf(
+		"Get-NetRoute -AddressFamily IPv6 -DestinationPrefix '::/0' -ErrorAction SilentlyContinue | "+
+			"Where-Object { $_.InterfaceIndex -ne %d } | Sort-Object RouteMetric | "+
+			"Select-Object -First 1 | ForEach-Object { \"$($_.InterfaceIndex)|$($_.NextHop)\" }",
+		tunIdx)
+	out, err := exec.Command("powershell", "-NoProfile", "-NonInteractive", "-Command", script).Output()
+	if err != nil {
+		return 0, "", fmt.Errorf("powershell Get-NetRoute: %w", err)
+	}
+	line := strings.TrimSpace(string(out))
+	if line == "" {
+		return 0, "", fmt.Errorf("no physical IPv6 default route found")
+	}
+	parts := strings.SplitN(line, "|", 2)
+	ifIdx, err := strconv.Atoi(strings.TrimSpace(parts[0]))
+	if err != nil {
+		return 0, "", fmt.Errorf("parse ipv6 route interface %q: %w", parts[0], err)
+	}
+	nextHop := ""
+	if len(parts) == 2 {
+		nextHop = strings.TrimSpace(parts[1])
+		if nextHop == "::" {
+			nextHop = "" // on-link
+		}
+	}
+	return ifIdx, nextHop, nil
 }
 
 // isRouteNotFound определяет, что ошибка связана с отсутствием маршрута —
@@ -284,9 +430,12 @@ func setAddress(name, addr string) error {
 // если маршрут уже существует, он заменяется командой `route change`
 // (аналог RouteReplace на Linux).
 func addRoute(idx int, route Route) error {
-	_, ipNet, err := net.ParseCIDR(route.Destination)
+	ip, ipNet, err := net.ParseCIDR(route.Destination)
 	if err != nil {
 		return fmt.Errorf("parse destination %q: %w", route.Destination, err)
+	}
+	if ip.To4() == nil {
+		return addRoute6(idx, ipNet, route.Gateway)
 	}
 	dest := ipNet.IP.String()
 	mask := net.IP(ipNet.Mask).String()
@@ -321,20 +470,53 @@ func addRoute(idx int, route Route) error {
 	return nil
 }
 
-// excludeHostFromTunnel добавляет хост-маршрут /32 к адресу VPN-сервера
-// через физический интерфейс (интерфейс маршрута по умолчанию, не
-// туннельный). Без этого default-маршрут через туннель «съедает» трафик
-// к самому серверу, и соединение рвётся (route loop).
-//
-// IPv6-адреса пропускаются: туннель IPv4-only, трафик к v6-серверу и так
-// не попадает в туннель — исключение не требуется.
+// addRoute6 добавляет IPv6-маршрут через туннельный интерфейс через netsh.
+// Идемпотентна: существующий маршрут заменяется (add → set).
+func addRoute6(idx int, ipNet *net.IPNet, gateway string) error {
+	args := []string{"interface", "ipv6", "add", "route",
+		fmt.Sprintf("prefix=%s", ipNet.String()),
+		fmt.Sprintf("interface=%d", idx),
+		fmt.Sprintf("metric=%d", routeMetric)}
+	if gateway != "" {
+		gw := net.ParseIP(gateway)
+		if gw == nil || gw.To4() != nil {
+			return fmt.Errorf("parse gateway %q: want IPv6 address", gateway)
+		}
+		args = append(args, fmt.Sprintf("nexthop=%s", gw.String()))
+	}
+	if err := runCmd("netsh", args...); err != nil {
+		args[2] = "set"
+		if serr := runCmd("netsh", args...); serr != nil {
+			return fmt.Errorf("add route %s via interface: %w", ipNet, serr)
+		}
+	}
+	return nil
+}
+
+// delRoute6 удаляет IPv6-маршрут через туннельный интерфейс.
+// Идемпотентна: отсутствующий маршрут не считается ошибкой.
+func delRoute6(idx int, ipNet *net.IPNet) error {
+	err := runCmd("netsh", "interface", "ipv6", "delete", "route",
+		fmt.Sprintf("prefix=%s", ipNet.String()),
+		fmt.Sprintf("interface=%d", idx))
+	if err != nil && !isRouteNotFound(err) {
+		return fmt.Errorf("delete route %s: %w", ipNet, err)
+	}
+	return nil
+}
+
+// excludeHostFromTunnel добавляет хост-маршрут (/32 для IPv4, /128 для
+// IPv6) к адресу VPN-сервера через физический интерфейс (интерфейс
+// маршрута по умолчанию, не туннельный). Без этого default-маршрут через
+// туннель «съедает» трафик к самому серверу, и соединение рвётся
+// (route loop).
 func excludeHostFromTunnel(tunName, host string) error {
 	ip := net.ParseIP(host)
 	if ip == nil {
 		return fmt.Errorf("invalid server host %q", host)
 	}
 	if ip.To4() == nil {
-		return nil
+		return excludeHost6(tunName, ip)
 	}
 
 	out, err := exec.Command("netsh", "interface", "ipv4", "show", "route").Output()
@@ -358,12 +540,12 @@ func excludeHostFromTunnel(tunName, host string) error {
 	return nil
 }
 
-// blockIPv6 добавляет маршрут ::/0 через туннельный интерфейс — защита от
-// утечки IPv6 при полном туннеле: v6-трафик уходит в туннель и гасится
-// на сервере (v6-клиентов в v4-подсети нет), а не мимо VPN. Идемпотентна:
-// существующий маршрут заменяется через `set route`. Метрика 5 ниже
-// типичной метрики физического default-маршрута (~25) — блокировка
-// выигрывает.
+// blockIPv6 добавляет маршрут ::/0 через туннельный интерфейс: если сервер
+// выдал клиенту IPv6-адрес, трафик идёт через NAT66; если IPv6 в туннеле
+// нет — это защита от утечки: v6-пакеты гасятся на сервере, а не уходят
+// мимо VPN. Идемпотентна: существующий маршрут заменяется через `set`.
+// Метрика 5 ниже типичной метрики физического default-маршрута (~25) —
+// туннельный маршрут выигрывает.
 func blockIPv6(idx int) error {
 	if err := runCmd("netsh", blockIPv6Args(idx, false)...); err != nil {
 		// Маршрут уже существует (повторное применение, например после

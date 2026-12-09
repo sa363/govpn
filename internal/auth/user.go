@@ -13,10 +13,15 @@ type User struct {
 	ID string
 	// SerialNumber это серийный номер клиентского сертификата.
 	SerialNumber *big.Int
-	// IP это адрес, назначенный клиенту внутри VPN-подсети.
+	// IP это IPv4-адрес, назначенный клиенту внутри VPN-подсети.
 	IP net.IP
-	// Subnet это VPN-подсеть, в которую входит клиент.
+	// Subnet это IPv4 VPN-подсеть, в которую входит клиент.
 	Subnet *net.IPNet
+	// IP6 это IPv6-адрес, назначенный клиенту внутри IPv6-подсети.
+	// nil, если IPv6 в туннеле не используется.
+	IP6 net.IP
+	// Subnet6 это IPv6 VPN-подсеть клиента (nil, если IPv6 не настроен).
+	Subnet6 *net.IPNet
 	// ConnectedAt это время установления соединения.
 	ConnectedAt time.Time
 }

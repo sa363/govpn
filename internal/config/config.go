@@ -8,6 +8,8 @@ import (
 	"time"
 
 	"gopkg.in/yaml.v3"
+
+	"vpn/pkg/crypto"
 )
 
 // Config holds the top-level VPN configuration.
@@ -44,14 +46,18 @@ type ServerConfig struct {
 	// (применяется значение по умолчанию).
 	CertPush *bool `yaml:"cert_push,omitempty"`
 	// CertWatchInterval — период проверки изменений файлов сертификатов
-	// (server.crt/ca.crt). При обнаружении изменений сервер автоматически
-	// рассылает клиентам новые сертификаты. 0 — авто-ротация отключена
-	// (можно запустить вручную по SIGUSR1). По умолчанию — 10 минут,
-	// чтобы листовые сертификаты (24ч) обновлялись до истечения срока.
+	// (server.crt/ca.crt) и сроков их действия. При обнаружении изменений
+	// сервер автоматически перевыпускает сертификаты. 0 — авто-ротация
+	// отключена (можно запустить вручную по SIGUSR1). По умолчанию — 10 минут.
 	CertWatchInterval time.Duration `yaml:"cert_watch_interval,omitempty"`
-	// LeafValidity — срок действия листовых сертификатов, выпускаемых
-	// при ротации. Пустое значение — 24 часа.
+	// LeafValidity — срок действия серверного листового сертификата,
+	// выпускаемого при самопродлении. Пустое значение — 24 часа.
 	LeafValidity time.Duration `yaml:"leaf_validity,omitempty"`
+	// ClientLeafValidity — срок действия клиентских листовых сертификатов,
+	// выпускаемых при продлении (cert_push). Клиент может не подключаться
+	// дольше серверного листа (он офлайн), поэтому по умолчанию 30 дней.
+	// Не зависит от leaf_validity: тот задаёт срок только серверного листа.
+	ClientLeafValidity time.Duration `yaml:"client_leaf_validity,omitempty"`
 }
 
 // ClientConfig holds client-specific settings.
@@ -92,17 +98,22 @@ type TunnelConfig struct {
 type NetworkConfig struct {
 	Subnet       string   `yaml:"subnet,omitempty"`
 	Gateway      string   `yaml:"gateway,omitempty"`
+	Subnet6      string   `yaml:"subnet6,omitempty"`
+	Gateway6     string   `yaml:"gateway6,omitempty"`
 	DNSServers   []string `yaml:"dns_servers,omitempty"`
 	NAT          bool     `yaml:"nat,omitempty"`
 	NATInterface string   `yaml:"nat_interface,omitempty"`
 	// FirewallDeny — сети (CIDR), доступ к которым запрещён VPN-клиентам
 	// (например, защита внутренних подсетей). Правила FORWARD DROP
-	// ставятся до разрешающих.
+	// ставятся до разрешающих. Сети IPv4 применяются к IPv4-подсети,
+	// IPv6 — к IPv6-подсети (если задана).
 	FirewallDeny []string `yaml:"firewall_deny,omitempty"`
 	Routes       []Route  `yaml:"routes,omitempty"`
-	// BlockIPv6 — защита от утечки IPv6: маршрут ::/0 через туннель.
-	// По умолчанию (nil) включается при полном туннеле (default-маршрут):
-	// туннель IPv4-only, и без блокировки v6-трафик уходил бы мимо VPN.
+	// BlockIPv6 — маршрут ::/0 через туннель. Если сервер выдаёт клиенту
+	// IPv6-адрес (network.subnet6), маршрут направляет IPv6-трафик в туннель
+	// (NAT66 на сервере). Если IPv6 в туннеле нет, маршрут работает как
+	// защита от утечки: v6-пакеты уходят в туннель и гасятся на сервере.
+	// По умолчанию (nil) включается при полном туннеле (default-маршрут).
 	// Явные true/false переопределяют поведение при любых маршрутах.
 	BlockIPv6 *bool  `yaml:"block_ipv6,omitempty"`
 	PostUp    string `yaml:"post_up,omitempty"`
@@ -191,6 +202,9 @@ func (sc *ServerConfig) applyDefaults() {
 	}
 	if sc.CAKeyFile == "" && sc.CAFile != "" {
 		sc.CAKeyFile = defaultCAKeyPath(sc.CAFile)
+	}
+	if sc.ClientLeafValidity <= 0 {
+		sc.ClientLeafValidity = crypto.DefaultClientLeafValidity
 	}
 }
 

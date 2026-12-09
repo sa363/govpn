@@ -29,10 +29,11 @@ type CertStore struct {
 	caFile   string // корневой CA (trust anchor)
 	crlFile  string // CRL (только сервер; может быть пустым)
 
-	mu    sync.RWMutex
-	leaf  *tls.Certificate
-	ca    *x509.Certificate
-	caPEM []byte
+	mu       sync.RWMutex
+	leaf     *tls.Certificate
+	leafCert *x509.Certificate // разобранный листовой сертификат (для проверки срока)
+	ca       *x509.Certificate
+	caPEM    []byte
 	// pool — кэшированный пул доверенных корней, построенный из caPEM.
 	// Пересоздаётся только в reloadLocked (при Reload/RefreshIfChanged),
 	// поэтому на каждый TLS handshake не пересобирается x509.NewCertPool.
@@ -96,12 +97,19 @@ func (s *CertStore) RefreshIfChanged() (bool, error) {
 func (s *CertStore) reloadLocked() error {
 	// Листовой сертификат и ключ.
 	var leaf *tls.Certificate
+	var leafCert *x509.Certificate
 	if s.certFile != "" && s.keyFile != "" {
 		cert, err := crypto.LoadCertificate(s.certFile, s.keyFile)
 		if err != nil {
 			return fmt.Errorf("tls: load certificate: %w", err)
 		}
 		leaf = cert
+		if len(cert.Certificate) > 0 {
+			// Ошибка разбора здесь не фатальна: TLS работает и без
+			// разобранной копии, а продление сертификата просто не
+			// сработает до следующего успешного reload.
+			leafCert, _ = x509.ParseCertificate(cert.Certificate[0])
+		}
 	}
 
 	// Корневой CA.
@@ -139,6 +147,7 @@ func (s *CertStore) reloadLocked() error {
 	}
 
 	s.leaf = leaf
+	s.leafCert = leafCert
 	s.ca = ca
 	s.caPEM = caPEM
 	s.pool = buildCertPool(caPEM)
@@ -172,6 +181,15 @@ func (s *CertStore) GetClientCertificate(_ *tls.CertificateRequestInfo) (*tls.Ce
 		return nil, errors.New("tls: no client certificate loaded")
 	}
 	return s.leaf, nil
+}
+
+// LeafCertificate возвращает разобранный листовой сертификат (серверный
+// или клиентский) либо nil, если сертификат не загружен/не разобран.
+// Используется сервером для проверки срока действия перед самопродлением.
+func (s *CertStore) LeafCertificate() *x509.Certificate {
+	s.mu.RLock()
+	defer s.mu.RUnlock()
+	return s.leafCert
 }
 
 // ClientCAs возвращает пул доверенных корней (для проверки клиентских
@@ -248,6 +266,13 @@ func (s *CertStore) ApplyBundle(caPEM, certPEM, keyPEM []byte) error {
 		}
 	}
 	return s.Reload()
+}
+
+// ApplyLeaf атомарно записывает новый листовой сертификат и ключ и
+// перечитывает хранилище. Используется сервером для самопродления
+// собственного сертификата: корневой CA при этом не меняется.
+func (s *CertStore) ApplyLeaf(certPEM, keyPEM []byte) error {
+	return s.ApplyBundle(nil, certPEM, keyPEM)
 }
 
 // atomicWrite записывает данные в файл атомарно: сначала во временный

@@ -10,7 +10,8 @@ import (
 var ErrPoolExhausted = errors.New("auth: no free addresses in pool")
 
 // IPPool выделяет уникальные IP-адреса клиентам внутри VPN-подсети.
-// Адреса шлюза (gateway) и широковещательный адрес никогда не выдаются.
+// Адреса шлюза и (для IPv4) широковещательный адрес никогда не выдаются.
+// Пул пригоден и для IPv4, и для IPv6-подсетей.
 type IPPool struct {
 	subnet  *net.IPNet
 	gateway net.IP
@@ -35,7 +36,9 @@ func (p *IPPool) Acquire() (net.IP, error) {
 
 	broadcast := broadcastIP(p.subnet)
 	for ip := nextIP(networkIP(p.subnet)); p.subnet.Contains(ip); ip = nextIP(ip) {
-		if ip.Equal(p.gateway) || ip.Equal(broadcast) {
+		// Широковещательного адреса в IPv6 нет: broadcastIP возвращает
+		// лишь адрес с единичными битами хоста.
+		if ip.Equal(p.gateway) || (len(ip) == net.IPv4len && ip.Equal(broadcast)) {
 			continue
 		}
 		key := ip.String()

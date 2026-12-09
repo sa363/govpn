@@ -258,6 +258,8 @@ func NewCertStore(certFile, keyFile, caFile, crlFile string) (*CertStore, error)
 func (s *CertStore) Reload() error                          // перечитать всё с диска
 func (s *CertStore) RefreshIfChanged() (bool, error)        // перечитать, если mtime изменился
 func (s *CertStore) ApplyBundle(caPEM, certPEM, keyPEM []byte) error // атомарная запись (temp+fsync+rename), ключ 0600
+func (s *CertStore) ApplyLeaf(certPEM, keyPEM []byte) error         // перевыпуск своего листа (CA не меняется)
+func (s *CertStore) LeafCertificate() *x509.Certificate            // разобранный лист (NotAfter для самопродления)
 func (s *CertStore) GetCertificate(...) (*tls.Certificate, error)    // текущий leaf+key
 func (s *CertStore) GetClientCertificate(...) (*tls.Certificate, error)
 func (s *CertStore) CA() *x509.Certificate
@@ -304,8 +306,12 @@ func (s *Server) PushCerts() error // перечитать CA, выпустит�
 - `PushCerts` требует `cfg.CAKeyFile != ""` и `cfg.CertPush`.
 - Автоматическая ротация — через `watchCerts` (запускается в `Start`,
   если `cfg.CertWatchInterval > 0` и установлен store; работает без
-  `cert_push`); ручная — `ReloadCerts()`/`Rotate()` или `SIGUSR1`
-  (в `cmd/server`).
+  `cert_push`): смена файлов по mtime плюс **самопродление по сроку** —
+  серверный лист и листы подключённых клиентов перевыпускаются, когда до
+  истечения остаётся треть соответствующего срока (`leaf_validity` /
+  `client_leaf_validity`). Новому клиенту с почти
+  истёкшим листом сервер выдаёт новый сразу при подключении. Ручная
+  ротация — `ReloadCerts()`/`Rotate()` или `SIGUSR1` (в `cmd/server`).
 
 ## Пакет `internal/client`
 
@@ -432,8 +438,9 @@ type ServerConfig struct{
     ListenAddr string; Transport string; MaxClients int; MTU int
     CAKeyFile string          // ca_key_file: ключ CA для выпуска листовых при ротации
     CertPush bool             // cert_push: рассылка новых сертификатов клиентам
-    CertWatchInterval time.Duration // cert_watch_interval: авто-ротация (0 — выкл, вручную через SIGUSR1)
-    LeafValidity time.Duration      // leaf_validity: срок листовых при ротации (0 — 24ч)
+    CertWatchInterval time.Duration // cert_watch_interval: авто-продление (0 — выкл, вручную через SIGUSR1)
+    LeafValidity time.Duration      // leaf_validity: срок серверного листа при продлении (0 — 24ч)
+    ClientLeafValidity time.Duration // client_leaf_validity: срок клиентского листа (0 — 30 дней)
     ...
 }
 type ClientConfig struct{ ServerAddr string; Transport string; DialTimeout time.Duration; MTU int; ... }

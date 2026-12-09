@@ -20,8 +20,10 @@ type PacketWriter interface {
 type Client struct {
 	// ID это идентификатор клиента (CN сертификата).
 	ID string
-	// IP это адрес клиента внутри VPN-подсети.
+	// IP это IPv4-адрес клиента внутри VPN-подсети.
 	IP net.IP
+	// IP6 это IPv6-адрес клиента (nil, если IPv6 в туннеле не используется).
+	IP6 net.IP
 	// Subnet это VPN-подсеть клиента.
 	Subnet *net.IPNet
 	// Writer отправляет IP-пакеты клиенту.
@@ -32,17 +34,36 @@ type Client struct {
 
 // Router маршрутизирует IP-пакеты между VPN-клиентами.
 type Router struct {
-	subnet  *net.IPNet
+	subnets []*net.IPNet
 	mu      sync.RWMutex
 	clients map[[16]byte]*Client
 }
 
 // NewRouter создаёт маршрутизатор для заданной VPN-подсети.
+// Дополнительные подсети (например IPv6) добавляются через AddSubnet.
 func NewRouter(subnet *net.IPNet) *Router {
-	return &Router{
-		subnet:  subnet,
+	r := &Router{
 		clients: make(map[[16]byte]*Client),
 	}
+	r.AddSubnet(subnet)
+	return r
+}
+
+// AddSubnet добавляет подсеть, адреса которой считаются принадлежащими
+// VPN. Нужна для IPv6: пакеты в IPv6-подсеть должны доставляться клиентам,
+// а не отбрасываться. Повторное добавление той же подсети игнорируется.
+func (r *Router) AddSubnet(subnet *net.IPNet) {
+	if subnet == nil {
+		return
+	}
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	for _, s := range r.subnets {
+		if s.String() == subnet.String() {
+			return
+		}
+	}
+	r.subnets = append(r.subnets, subnet)
 }
 
 // ipKey преобразует IP-адрес в фиксированный 16-байтовый ключ карты
@@ -63,8 +84,9 @@ func ipKey(ip net.IP) ([16]byte, bool) {
 	return [16]byte{}, false
 }
 
-// Register добавляет клиента в таблицу маршрутизации.
-// Возвращает ошибку, если адрес клиента уже занят.
+// Register добавляет клиента в таблицу маршрутизации (по IPv4- и,
+// если он назначен, IPv6-адресу). Возвращает ошибку, если адрес клиента
+// уже занят.
 func (r *Router) Register(c *Client) error {
 	if c == nil {
 		return errors.New("router: client is nil")
@@ -76,19 +98,31 @@ func (r *Router) Register(c *Client) error {
 		return errors.New("router: client has no writer")
 	}
 
+	keys := make([][16]byte, 0, 2)
 	key, ok := ipKey(c.IP)
 	if !ok {
 		return fmt.Errorf("router: client has invalid IP address %v", c.IP)
+	}
+	keys = append(keys, key)
+	if c.IP6 != nil {
+		key6, ok := ipKey(c.IP6)
+		if !ok {
+			return fmt.Errorf("router: client has invalid IPv6 address %v", c.IP6)
+		}
+		keys = append(keys, key6)
 	}
 
 	r.mu.Lock()
 	defer r.mu.Unlock()
 
-	if _, exists := r.clients[key]; exists {
-		return fmt.Errorf("router: address %s already in use", c.IP.String())
+	for _, k := range keys {
+		if _, exists := r.clients[k]; exists {
+			return fmt.Errorf("router: address %s already in use", c.IP.String())
+		}
 	}
-
-	r.clients[key] = c
+	for _, k := range keys {
+		r.clients[k] = c
+	}
 	return nil
 }
 
@@ -116,15 +150,25 @@ func (r *Router) Lookup(ip net.IP) (*Client, bool) {
 }
 
 // Route доставляет пакет клиенту, чей адрес указан в заголовке назначения.
-// Пакеты вне VPN-подсети или адресованные неизвестному клиенту
+// Пакеты вне VPN-подсетей или адресованные неизвестному клиенту
 // возвращают ErrNoRoute и отбрасываются.
 func (r *Router) Route(packet []byte) error {
 	dst := packetDst(packet)
-	if dst == nil || !r.subnet.Contains(dst) {
+	if dst == nil {
+		return ErrNoRoute
+	}
+	key, ok := ipKey(dst)
+	if !ok {
 		return ErrNoRoute
 	}
 
-	c, ok := r.Lookup(dst)
+	r.mu.RLock()
+	defer r.mu.RUnlock()
+
+	if !r.containsLocked(dst) {
+		return ErrNoRoute
+	}
+	c, ok := r.clients[key]
 	if !ok {
 		return ErrNoRoute
 	}
@@ -135,11 +179,28 @@ func (r *Router) Route(packet []byte) error {
 	return nil
 }
 
-// ClientCount возвращает количество подключённых клиентов.
+// containsLocked сообщает, входит ли адрес в одну из VPN-подсетей.
+// Требует удержания r.mu (чтение или запись).
+func (r *Router) containsLocked(ip net.IP) bool {
+	for _, s := range r.subnets {
+		if s.Contains(ip) {
+			return true
+		}
+	}
+	return false
+}
+
+// ClientCount возвращает количество подключённых клиентов (уникальных:
+// клиент с IPv4- и IPv6-адресом занимает две записи таблицы, но считается
+// один раз).
 func (r *Router) ClientCount() int {
 	r.mu.RLock()
 	defer r.mu.RUnlock()
-	return len(r.clients)
+	seen := make(map[*Client]struct{}, len(r.clients))
+	for _, c := range r.clients {
+		seen[c] = struct{}{}
+	}
+	return len(seen)
 }
 
 // packetDst извлекает адрес назначения из заголовка IP-пакета.

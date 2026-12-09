@@ -380,6 +380,139 @@ func TestHandleControlCertAck(t *testing.T) {
 	}
 }
 
+// TestAutoRenewServerCertBeforeExpiry проверяет самопродление серверного
+// сертификата по сроку действия: даже если файлы не менялись, лист с
+// коротким сроком перевыпускается от текущего CA при старте/тике watcher.
+// Без этого после 24 часов сервер предъявлял бы истёкший сертификат.
+func TestAutoRenewServerCertBeforeExpiry(t *testing.T) {
+	dir := t.TempDir()
+	caCert, caKey, err := crypto.GenerateCA("VPN Test CA")
+	if err != nil {
+		t.Fatalf("generate CA: %v", err)
+	}
+	caFile := filepath.Join(dir, "ca.crt")
+	writePEMFile(t, caFile, "CERTIFICATE", caCert.Raw)
+	caKeyFile := filepath.Join(dir, "ca.key")
+	writeECKey(t, caKeyFile, caKey)
+
+	srvCertFile := filepath.Join(dir, "server.crt")
+	srvKeyFile := filepath.Join(dir, "server.key")
+	short, err := crypto.GenerateServerCertValidity(caCert, caKey, "127.0.0.1", 2*time.Second)
+	if err != nil {
+		t.Fatalf("generate short server cert: %v", err)
+	}
+	writePEMFile(t, srvCertFile, "CERTIFICATE", short.Certificate[0])
+	writeECKey(t, srvKeyFile, short.PrivateKey.(*ecdsa.PrivateKey))
+
+	srvTLS, store, err := vtls.NewServerConfig(srvCertFile, srvKeyFile, caFile, "")
+	if err != nil {
+		t.Fatalf("server TLS config: %v", err)
+	}
+	before := storeLeafDER(t, store)
+
+	srv, _ := newTestServer(t, &config.ServerConfig{
+		CAFile:            caFile,
+		CAKeyFile:         caKeyFile,
+		CertWatchInterval: 20 * time.Millisecond,
+		LeafValidity:      time.Hour,
+	}, srvTLS, store)
+
+	if err := srv.Start(); err != nil {
+		t.Fatalf("start server: %v", err)
+	}
+	t.Cleanup(func() { _ = srv.Close() })
+
+	after := storeLeafDER(t, store)
+	if bytes.Equal(before, after) {
+		t.Fatal("server certificate was not auto-renewed before expiry")
+	}
+	cert, err := x509.ParseCertificate(after)
+	if err != nil {
+		t.Fatalf("parse renewed cert: %v", err)
+	}
+	if err := crypto.VerifyCertificate(cert, caCert); err != nil {
+		t.Fatalf("renewed cert not signed by CA: %v", err)
+	}
+	if err := cert.VerifyHostname("127.0.0.1"); err != nil {
+		t.Fatalf("renewed cert lost SAN/hostname: %v", err)
+	}
+	if remaining := time.Until(cert.NotAfter); remaining < 50*time.Minute {
+		t.Fatalf("renewed cert remaining = %v, want about 1h", remaining)
+	}
+
+	// Новый сертификат записан и на диск: после рестарта сервер не
+	// вернётся к истёкшему листу.
+	onDisk, err := os.ReadFile(srvCertFile)
+	if err != nil {
+		t.Fatalf("read renewed cert file: %v", err)
+	}
+	block, _ := pem.Decode(onDisk)
+	if block == nil {
+		t.Fatal("renewed cert file has no PEM block")
+	}
+	diskCert, err := x509.ParseCertificate(block.Bytes)
+	if err != nil {
+		t.Fatalf("parse renewed cert file: %v", err)
+	}
+	if !diskCert.Equal(cert) {
+		t.Fatal("certificate on disk differs from store")
+	}
+}
+
+// TestServerClientLeafValidity проверяет выбор срока клиентских листов:
+// явный client_leaf_validity, а без него — 30-дневный дефолт, независимо
+// от leaf_validity (иначе клиент после долгого офлайна не пройдёт handshake).
+func TestServerClientLeafValidity(t *testing.T) {
+	for _, tt := range []struct {
+		name string
+		cfg  config.ServerConfig
+		want time.Duration
+	}{
+		{name: "default", cfg: config.ServerConfig{}, want: crypto.DefaultClientLeafValidity},
+		{name: "independent from leaf_validity", cfg: config.ServerConfig{LeafValidity: 2 * time.Hour}, want: crypto.DefaultClientLeafValidity},
+		{name: "explicit client", cfg: config.ServerConfig{ClientLeafValidity: 720 * time.Hour}, want: 720 * time.Hour},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			s := &Server{cfg: &tt.cfg}
+			if got := s.clientLeafValidity(); got != tt.want {
+				t.Fatalf("clientLeafValidity() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestExpiringClients проверяет выбор клиентов для продления: под порог
+// попадают только сертификаты с близким сроком истечения, а клиенты без
+// известного срока (certNotAfter == zero) не продлеваются.
+func TestExpiringClients(t *testing.T) {
+	dir := t.TempDir()
+	caFile, _, _, srvCert, srvKey := genServerPKI(t, dir, "VPN Test CA")
+	srvTLS, store, err := vtls.NewServerConfig(srvCert, srvKey, caFile, "")
+	if err != nil {
+		t.Fatalf("server TLS config: %v", err)
+	}
+	srv, _ := newTestServer(t, &config.ServerConfig{CAFile: caFile}, srvTLS, store)
+	srv.renewBefore = time.Minute
+
+	srv.clients["soon"] = &clientConn{id: "soon", certNotAfter: time.Now().Add(30 * time.Second)}
+	srv.clients["later"] = &clientConn{id: "later", certNotAfter: time.Now().Add(time.Hour)}
+	srv.clients["unknown"] = &clientConn{id: "unknown"}
+
+	got := srv.expiringClients()
+	if len(got) != 1 || got[0].id != "soon" {
+		t.Fatalf("expiringClients() = %v, want [soon]", clientIDs(got))
+	}
+}
+
+// clientIDs возвращает id клиентов (для диагностики в тестах).
+func clientIDs(ccs []*clientConn) []string {
+	ids := make([]string, len(ccs))
+	for i, cc := range ccs {
+		ids[i] = cc.id
+	}
+	return ids
+}
+
 // TestParseCAKeyPKCS8 проверяет, что loadCAKey принимает ключ CA в
 // формате PKCS#8 (а не только SEC1), как пишет certutil.WriteKey.
 func TestParseCAKeyPKCS8(t *testing.T) {

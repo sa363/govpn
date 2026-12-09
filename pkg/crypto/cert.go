@@ -22,10 +22,15 @@ const (
 	// обновлять trust anchor: новые server/client сертификаты подписываются
 	// тем же CA.
 	DefaultCAValidity = 365 * 24 * time.Hour
-	// DefaultLeafValidity — срок листовых (серверных/клиентских)
-	// сертификатов (24 часа). Короткий срок ограничивает ущерб
-	// при компрометации ключа.
+	// DefaultLeafValidity — срок серверных листовых сертификатов
+	// (24 часа). Короткий срок ограничивает ущерб при компрометации
+	// ключа; сервер продлевает свой сертификат автоматически.
 	DefaultLeafValidity = 24 * time.Hour
+	// DefaultClientLeafValidity — срок клиентских листовых сертификатов
+	// (30 дней). Клиент может подолгу не подключаться (отпуск, выключенный
+	// ноутбук), и сертификат не должен истекать за это время; отзыв
+	// компрометированного ключа выполняется через CRL.
+	DefaultClientLeafValidity = 30 * 24 * time.Hour
 )
 
 // GenerateCA generates a root CA certificate and private key.
@@ -81,6 +86,15 @@ func GenerateServerCert(caCert *x509.Certificate, caKey *ecdsa.PrivateKey, host 
 
 // GenerateServerCertValidity генерирует серверный сертификат с заданным сроком.
 func GenerateServerCertValidity(caCert *x509.Certificate, caKey *ecdsa.PrivateKey, host string, validity time.Duration) (*tls.Certificate, error) {
+	return GenerateServerCertSANs(caCert, caKey, host, nil, nil, validity)
+}
+
+// GenerateServerCertSANs генерирует серверный сертификат с явным набором
+// SAN (DNS-имена и IP-адреса). Если оба набора пусты, SAN выводится из
+// commonName (IP → IPAddresses, иначе DNSNames) — это нужно при
+// самопродлении, когда сертификат перевыпускается с прежними SAN.
+func GenerateServerCertSANs(caCert *x509.Certificate, caKey *ecdsa.PrivateKey,
+	commonName string, dnsNames []string, ipAddresses []net.IP, validity time.Duration) (*tls.Certificate, error) {
 	priv, err := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	if err != nil {
 		return nil, err
@@ -93,18 +107,18 @@ func GenerateServerCertValidity(caCert *x509.Certificate, caKey *ecdsa.PrivateKe
 
 	// SAN: для DNS-имени — DNSNames, для IP-адреса — IPAddresses
 	// (x509.VerifyHostname проверяет IP только по IPAddresses SAN).
-	var dnsNames []string
-	var ipAddresses []net.IP
-	if ip := net.ParseIP(host); ip != nil {
-		ipAddresses = append(ipAddresses, ip)
-	} else {
-		dnsNames = append(dnsNames, host)
+	if len(dnsNames) == 0 && len(ipAddresses) == 0 && commonName != "" {
+		if ip := net.ParseIP(commonName); ip != nil {
+			ipAddresses = []net.IP{ip}
+		} else {
+			dnsNames = []string{commonName}
+		}
 	}
 
 	template := &x509.Certificate{
 		SerialNumber: serial,
 		Subject: pkix.Name{
-			CommonName: host,
+			CommonName: commonName,
 		},
 		NotBefore: time.Now(),
 		NotAfter:  time.Now().Add(validity),
@@ -145,10 +159,10 @@ func GenerateServerCertValidity(caCert *x509.Certificate, caKey *ecdsa.PrivateKe
 }
 
 // GenerateClientCert generates a client certificate signed by the given CA.
-// The certificate is valid for DefaultLeafValidity (24 hours) and uses the
-// clientID as the common name.
+// The certificate is valid for DefaultClientLeafValidity (30 days) and uses
+// the clientID as the common name.
 func GenerateClientCert(caCert *x509.Certificate, caKey *ecdsa.PrivateKey, clientID string) (*tls.Certificate, error) {
-	return GenerateClientCertValidity(caCert, caKey, clientID, DefaultLeafValidity)
+	return GenerateClientCertValidity(caCert, caKey, clientID, DefaultClientLeafValidity)
 }
 
 // GenerateClientCertValidity генерирует клиентский сертификат с заданным сроком.

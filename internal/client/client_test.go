@@ -175,8 +175,8 @@ func TestOptionsBlockIPv6Explicit(t *testing.T) {
 	}
 }
 
-// TestResolveServerHost: извлечение IPv4-адреса сервера для исключения
-// из туннеля. Hostname не тестируется (требует DNS).
+// TestResolveServerHost: извлечение IP-адреса сервера (IPv4 или IPv6) для
+// исключения из туннеля. Hostname не тестируется (требует DNS).
 func TestResolveServerHost(t *testing.T) {
 	tests := []struct {
 		name    string
@@ -186,7 +186,8 @@ func TestResolveServerHost(t *testing.T) {
 	}{
 		{name: "host:port", in: "10.0.0.1:443", want: "10.0.0.1"},
 		{name: "bare ip", in: "10.0.0.1", want: "10.0.0.1"},
-		{name: "ipv6 host:port", in: "[::1]:443", wantErr: true},
+		{name: "ipv6 host:port", in: "[::1]:443", want: "::1"},
+		{name: "bare ipv6", in: "2a0d:6c2:16::11c", want: "2a0d:6c2:16::11c"},
 		{name: "empty", in: "", wantErr: true},
 	}
 	for _, tt := range tests {

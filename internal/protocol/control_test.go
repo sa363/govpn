@@ -261,3 +261,52 @@ func TestReadIPPacketNoControlHandler(t *testing.T) {
 		t.Fatalf("unexpected packet: %v", pkt)
 	}
 }
+
+// TestAssignIPv6RoundTrip проверяет передачу IPv6-адреса вместе с IPv4
+// и валидацию IPv6-части (семейство, длина префикса).
+func TestAssignIPv6RoundTrip(t *testing.T) {
+	b := &AssignIPBody{IP: "10.0.0.2", Mask: 24, IP6: "fd00:88::2", Mask6: 64}
+
+	data, err := MarshalAssignIP(b)
+	if err != nil {
+		t.Fatalf("marshal: %v", err)
+	}
+	got, err := UnmarshalAssignIP(data)
+	if err != nil {
+		t.Fatalf("unmarshal: %v", err)
+	}
+	if got.IP6 != "fd00:88::2" || got.Mask6 != 64 {
+		t.Fatalf("ipv6 = %q/%d, want fd00:88::2/64", got.IP6, got.Mask6)
+	}
+
+	// Без IPv6-части поле отсутствует в JSON (обратная совместимость).
+	data, err = MarshalAssignIP(&AssignIPBody{IP: "10.0.0.2", Mask: 24})
+	if err != nil {
+		t.Fatalf("marshal v4-only: %v", err)
+	}
+	if string(data) != `{"ip":"10.0.0.2","mask":24}` {
+		t.Fatalf("json = %s, want ipv6 fields omitted", data)
+	}
+
+	cases := []struct {
+		name string
+		body AssignIPBody
+	}{
+		{"ipv4 as v6", AssignIPBody{IP: "10.0.0.2", Mask: 24, IP6: "10.0.0.3", Mask6: 64}},
+		{"bad v6", AssignIPBody{IP: "10.0.0.2", Mask: 24, IP6: "not-an-ip", Mask6: 64}},
+		{"zero prefix", AssignIPBody{IP: "10.0.0.2", Mask: 24, IP6: "fd00:88::2", Mask6: 0}},
+		{"prefix > 128", AssignIPBody{IP: "10.0.0.2", Mask: 24, IP6: "fd00:88::2", Mask6: 129}},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if _, err := MarshalAssignIP(&tc.body); err == nil {
+				t.Fatal("expected validation error")
+			}
+		})
+	}
+
+	// Старый формат JSON (без ip6) читается.
+	if _, err := UnmarshalAssignIP([]byte(`{"ip":"10.0.0.2","mask":24}`)); err != nil {
+		t.Fatalf("unexpected error for legacy JSON: %v", err)
+	}
+}

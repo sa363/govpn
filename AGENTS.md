@@ -1,74 +1,101 @@
 # AGENTS.md
 
-Руководство для контрибьюторов SSL VPN на Go (модуль `vpn`). Туннель с взаимной
-аутентификацией mTLS 1.3, передача IP-пакетов через TUN поверх TCP (TLS 1.3)
-или UDP (QUIC).
+SSL VPN на Go (module `vpn`): mTLS 1.3, IP-пакеты через TUN поверх TCP/TLS или
+QUIC. Сервер — Linux-only, клиент — Linux и Windows (Wintun). Комментарии,
+README и docs — на русском.
 
-## Структура проекта и организация модулей
+## Проверки перед коммитом
 
-- `cmd/server/`, `cmd/client/`, `cmd/tray/` — точки входа; тонкие обёртки, вся логика в `internal/`
-- `internal/` — приватные пакеты: `config/` (загрузка/валидация YAML), `protocol/`
-  (кадры, LZ4, фрагментация), `transport/` (абстракция TCP/QUIC), `tls/` (mTLS, CRL,
-  ротация `cert_push`), `client/` и `server/` (туннельные циклы), `router/`
-  (распределение пакетов), `tunnel/` (TUN: Linux `/dev/net/tun`, Windows Wintun),
-  `auth/` (проверка клиентских сертификатов), `ipc/` (JSON-lines управление
-  демоном из tray: named pipe / unix socket)
-- `cmd/tray/` — системный трей Windows (`vpn-tray.exe`, systray без CGO);
-  сам запускает `vpn-client -ipc` и управляет им через IPC; Linux — заглушка
-- `pkg/` — переиспользуемые: `crypto/` (генерация CA/сертификатов), `logger/` (slog)
-- `scripts/` — утилиты PKI: `genca`, `genserver`, `genclient`, `revoke`
-- `configs/` — примеры YAML; `certs/` — сертификаты и `crl.json` (в gitignore)
-- `docs/` — `architecture.md`, `api.md`, `INSTALL.md`, `troubleshooting.md`, `tray.md`
-- `e2e/` — Docker-тесты; `deploy/` — systemd-юниты
-- Особенность кроссплатформенности: файлы `hook_unix.go`/`hook_windows.go`,
-  `interface.go`/`interface_windows.go`, `pipe_unix.go`/`pipe_windows.go`,
-  `tray_linux.go`/`tray_windows.go` — build tags по ОС
+- Минимум как в CI: `go vet ./...` и `go test ./... -count=1 -race`.
+- `make check` = `fmt vet test vet-windows` — строже CI: `make fmt` падает на
+  любом неотформатированном файле, а `vet-windows` кросс-компилирует Windows-ветку.
+- CI **не** проверяет gofmt, форматирование — на вас (`gofmt -l .`).
+- Один тест: `go test ./internal/integration -run TestClientServerPacketFlow -count=1 -race`.
+  `TestLoadManyClients` (120 клиентов × 2 транспорта) — самый долгий, запускайте точечно.
+- Фаззинг: `go test ./internal/protocol -fuzz FuzzDecompress` (сиды гоняются и в обычном `go test`).
+- `make` на Windows-хосте может отсутствовать: выполняйте те же `go`-команды
+  напрямую (Makefile — источник истины), но `fmt`/`vet-windows` рассчитаны на Unix-шелл.
+- Без `certs/` не запустятся ни сервер/клиент, ни `make e2e`: сначала `make certs`
+  (каталог в gitignore — в свежем клоне его нет).
 
-## Команды сборки, тестирования и разработки
+## Платформы и сборка
 
-```bash
-make build                       # bin/vpn-server + bin/vpn-client
-make build-client-windows        # кросс-сборка vpn-client.exe (без CGO)
-make wintun-dll                  # скачать официальный wintun.dll 0.14.1 в bin/
-make test                        # go test ./... -count=1 -race
-make vet                         # go vet ./...
-make fmt                         # проверка gofmt -l
-make check                       # fmt + vet + test
-make hooks                       # установить pre-commit хук gitleaks (нужен pre-commit)
-make gitleaks                    # скан staged-изменений на секреты (нужен gitleaks в PATH)
-make certs                       # CA + серверный + клиентский сертификаты
-make e2e                         # Docker E2E (сервер+клиент, ping/iperf3)
-make clean                       # удалить bin/
-```
+- `cmd/server` — `//go:build linux`: на Windows `go build ./...`/`go test ./...`
+  его не видят. Linux-ветку проверяет только CI-job `linux` (или WSL/Linux-хост).
+- Windows-код клиента/tray/ipc/tunnel скрыт build tags и под Linux не тестируется —
+  для него есть `make vet-windows` (build + vet + `go test -c`).
+- `make build` собирает не только сервер и Linux-клиент: ещё PKI-утилиты,
+  `vpn-client.exe` и `vpn-tray.exe`.
+- Кросс-сборки под роутеры: `make build-client-mipsle` (Keenetic KN-3010),
+  `make build-client-mips` (OpenWrt TL-MR3020); упаковка — `deploy/{keenetic,openwrt}/`.
+- Windows-клиенту рядом нужен `wintun.dll` (`make wintun-dll`, curl+unzip); tray
+  ищет `vpn-client.exe` рядом с собой и сам запускает его с `-ipc`.
+- `go.mod` требует Go 1.26 (в README «1.25+» — устарело); CI использует 1.26.
+- Ручной запуск: `sudo VPN_CONFIG=configs/server.yaml go run ./cmd/server`
+  (Linux, root) и `VPN_CONFIG=configs/client.yaml go run ./cmd/client`;
+  Windows-клиент — только от Администратора.
 
-Запуск вручную: `sudo VPN_CONFIG=configs/client.yaml go run ./cmd/client`.
-Сертификаты: `make server-cert HOST=...`, `make client-cert NAME=alice`,
-отзыв — `make revoke SERIAL=<номер>`.
+## Структура
 
-## Стиль кода и правила именования
+- `cmd/{server,client,tray}` — тонкие точки входа; логика в `internal/`.
+- `internal/`: `config` (YAML), `protocol` (кадры/LZ4/фрагментация),
+  `transport` (TCP/QUIC), `tls` (mTLS, CRL, `CertStore`), `auth` (сертификаты,
+  пул IP), `server`/`client` (туннельные циклы), `router`, `tunnel` (TUN, NAT,
+  firewall), `ipc` (JSON-lines для tray).
+- `pkg/`: `crypto` (PKI), `logger` (slog). `scripts/`: `genca`, `genserver`,
+  `genclient`, `revoke`.
+- `configs/*.example` — единственные конфиги в git; реальные `*.yaml` в gitignore.
+- `deploy/` — systemd, Docker-образ сервера (`deploy/docker`), HAProxy
+  L4-проброс, пакеты/init для OpenWrt и Keenetic; `e2e/` — Linux Docker;
+  `docs/plans/` — планы крупных работ (Keenetic и т.п.).
+- В gitignore: `certs/`, `configs/*.yaml`, `deploy/keenetic/client.yaml`,
+  `deploy/openwrt/out/`, `bin/`, `router/`, `.opencode/`.
 
-- Форматирование — только `gofmt` (см. `make fmt`). Комментарии и README — на русском.
-- Публичный API пакетов документируется (см. `docs/api.md`); для экспортируемых
-  идентификаторов пишите doc-комментарии.
-- Тесты рядом с кодом (`*_test.go`), включая фаззинг (`protocol/fuzz_test.go`) и
-  интеграционные (`internal/integration/`). Запуск: `go test ./... -count=1 -race`.
-- Кроссплатформенный код — разделяйте build tags, не ломайте сборку Windows.
+## Ловушки, которые легко пропустить
 
-## Рекомендации по VCS: коммиты и пулл-реквесты
+- Имя TUN назначает ядро (первый свободный `tunN`). `tunnel.device_name` и
+  `client.tun_device` **не поддерживаются** (встречаются в README и старых
+  конфигах) — не «чините» это как баг.
+- Конфиг парсится обычным `yaml.Unmarshal` без `KnownFields`: опечатка в ключе
+  молча игнорируется. Сверяйтесь с `configs/*.example` и `internal/config`.
+- `client.local_addr` — только запрос; фактический адрес выдаёт сервер
+  (`MsgAssignIP`) из пула `network.subnet`.
+- Транспорт: сервер `tcp|quic|dual` (пусто = `dual`), клиент `tcp|quic|auto`
+  (пусто = `auto`). `auto` переключается QUIC→TCP **только** при ошибке
+  dial/handshake; ошибки mTLS/CRL и обрыв установленного соединения fallback не дают.
+- QUIC: клиент сразу после connect шлёт hello (`SendKeepAlive`), иначе серверный
+  `AcceptStream` блокируется до первого IP-пакета.
+- IPv6 в туннеле включается только на сервере: `network.subnet6` +
+  `network.gateway6` (задаются вместе). Адрес приходит клиенту в том же
+  `MsgAssignIP` (`ip6`/`mask6`, omitempty — обратная совместимость), NAT66 —
+  `ip6tables`. Адрес сервера исключается из туннеля `/128`, иначе маршрут
+  `::/0` в туннель рвёт соединение при IPv6-транспорте.
+- Ротация: сервер следит за `server.crt`/`ca.crt` (`cert_watch_interval`, по
+  умолчанию 10m) и **сам продлевает** свои и клиентские листы по `NotAfter`
+  (за треть срока), для чего нужен `ca.key`; `cert_push` (включён по
+  умолчанию) доставляет их подключённым клиентам. Внешний cron не нужен.
+  Серверные листы живут 24ч, клиентские — **30 дней** (`client_leaf_validity`):
+  клиент может быть офлайн до месяца; уже истёкшим нужен разовый перевыпуск.
+  Не отключайте ротацию «для простоты».
+- Ошибки NAT/firewall/маршрутов нефатальны: сервер/клиент пишет warning и
+  продолжает. Успешный E2E (там `nat: false`) не доказывает работу NAT.
 
-- Коммиты — короткие описательные сообщения на русском/английском с префиксом
-  области: `client:`, `server:`, `protocol:`, `tls:`, `tunnel:`, `docs:`, `ci:`
-  (например, «tls: support cert rotation via cert_push»).
-- PR описывает проблему, изменения и как протестировано (обязательно `make check`).
-- Ссылайтесь на связанные issues; для изменений CLI/конфигурации прикладывайте
-  примеры и скриншоты/вывод при необходимости.
-- Перед первым коммитом установите хуки: `pre-commit install` (или `make hooks`).
-  Хук `gitleaks` (см. `.pre-commit-config.yaml`) сканирует staged-изменения на
-  секреты и блокирует коммит при обнаружении; полный скан — `make gitleaks`.
+## Тесты и E2E
 
-## Безопасность и архитектура
+- `internal/integration/` — реальный mTLS + `mockTUN` в памяти, без root и Docker:
+  обмен пакетами TCP/QUIC (`dual`↔`auto`), fallback на TCP, отказ чужому CA,
+  ротация (`rotation_test.go`) и самопродление по сроку (`renew_test.go`).
+- `make e2e` (`bash e2e/run-e2e-docker.sh`) — Linux + Docker с `/dev/net/tun` и
+  `NET_ADMIN`; монтирует `certs/` и сам сертификаты не генерирует. На Windows не запускается.
 
-- Не ослабляйте mTLS/CRL-проверку (`tls/client_auth: require_and_verify`).
-- Не логируйте секреты (ключи, пароли).
-- Ключевые архитектурные решения — в `docs/architecture.md`; при изменении
-  протокола/транспорта согласовывайте с ним.
+## Стиль, VCS, безопасность
+
+- Только `gofmt`; экспортируемые идентификаторы — с doc-комментарием (`docs/api.md`).
+- Коммиты коротко, с префиксом области: `client:`, `server:`, `protocol:`, `tls:`,
+  `tunnel:`, `docs:`, `ci:`, `deploy:`.
+- Перед первым коммитом: `pre-commit install` (`make hooks`); gitleaks-хук и
+  CI-джоб блокируют коммит/push при утечке секретов.
+- Не ослабляйте `tls.client_auth: require_and_verify` и CRL-проверку; не логируйте
+  ключи, пароли и содержимое сертификатов.
+- Архитектурные решения — в `docs/architecture.md`; изменения протокола или
+  транспорта сверяйте с ним.

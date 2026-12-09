@@ -9,6 +9,7 @@ import (
 	"net"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"vpn/internal/config"
@@ -61,10 +62,16 @@ type Options struct {
 	DialTimeout time.Duration
 	// PostUp — команда, выполняемая после настройки TUN-интерфейса.
 	PostUp string
-	// BlockIPv6 — защита от утечки IPv6 (маршрут ::/0 через туннель).
-	// По умолчанию включается при полном туннеле (default-маршрут);
-	// явный network.block_ipv6 в конфиге переопределяет поведение.
+	// BlockIPv6 — маршрут ::/0 через туннель. По умолчанию включается при
+	// полном туннеле (default-маршрут); явный network.block_ipv6 в конфиге
+	// переопределяет поведение. Если сервер выдал IPv6-адрес и туннель
+	// полный, маршрут добавляется независимо от флага: IPv6-трафик должен
+	// идти через VPN (NAT66 на сервере), а не мимо него.
 	BlockIPv6 bool
+	// FullTunnel — маршруты содержат 0.0.0.0/0 (весь IPv4-трафик через VPN).
+	// Используется, чтобы направить IPv6 в туннель, когда сервер выдал
+	// IPv6-адрес.
+	FullTunnel bool
 	// TUNFactory — опциональная фабрика TUN-устройства. Если задана,
 	// используется вместо создания реального TUN-интерфейса
 	// (полезно для тестов и эмуляции).
@@ -76,6 +83,24 @@ type Options struct {
 	//     (cert_push с сервера) и атомарно применяет их.
 	// Без него клиент работает со статическим tlsConfig.
 	CertStore *vtls.CertStore
+	// NetworkOps — опциональная подмена операций с адресами и маршрутами
+	// интерфейса. Нужна тестам (интеграционные тесты не должны трогать
+	// реальные netsh/netlink) и нестандартным платформам. nil — используются
+	// штатные реализации из пакета tunnel.
+	NetworkOps *NetworkOps
+}
+
+// NetworkOps — набор операций с сетевой конфигурацией интерфейса,
+// которые клиент выполняет при получении адресов и при паузе.
+type NetworkOps struct {
+	// SetAddr назначает IPv4-адрес ("ip/mask") интерфейсу.
+	SetAddr func(name, addr string) error
+	// SetAddr6 назначает IPv6-адрес ("ip/prefix") интерфейсу.
+	SetAddr6 func(name, addr string) error
+	// ReapplyRoutes восстанавливает маршруты интерфейса после смены адреса.
+	ReapplyRoutes func(name string, cfg *tunnel.InterfaceConfig) error
+	// RemoveRoutes снимает маршруты интерфейса (пауза).
+	RemoveRoutes func(name string, cfg *tunnel.InterfaceConfig) error
 }
 
 // Client устанавливает VPN-соединение и передаёт IP-пакеты
@@ -88,6 +113,12 @@ type Client struct {
 	tunnel tunnel.Tunnel
 	mu     sync.Mutex
 	conn   *protocol.ProtocolConn
+
+	// certIter — порядковый номер последнего применённого обновления
+	// сертификатов. Защищает от повторного применения устаревшего кадра;
+	// хранится на клиенте, а не глобально, чтобы независимые клиенты
+	// в одном процессе (тесты) не блокировали друг другу обновления.
+	certIter atomic.Uint64
 
 	// packets — канал пакетов из TUN. Заполняется одной долгоживущей
 	// горутиной на весь Run (см. tunnelReader) и дрейнится sendLoop
@@ -114,9 +145,15 @@ type Client struct {
 	// TUN-интерфейсе (изначально конфиг-адрес; после применения выданного
 	// — выданный). setIfaceAddr переустанавливает адрес интерфейса;
 	// зависимость инжектируется для тестируемости.
-	assignedIP   string
-	ifaceAddr    string
-	setIfaceAddr func(name, addr string) error
+	//
+	// assignedIP6/ifaceAddr6 — то же для IPv6: адрес выдаётся сервером,
+	// когда в туннеле включён IPv6 (network.subnet6).
+	assignedIP    string
+	ifaceAddr     string
+	assignedIP6   string
+	ifaceAddr6    string
+	setIfaceAddr  func(name, addr string) error
+	setIfaceAddr6 func(name, addr string) error
 
 	// serverHost — IPv4-адрес VPN-сервера (endpoint), вычисленный в setupTUN
 	// и используемый при восстановлении маршрутов интерфейса.
@@ -178,14 +215,30 @@ func New(tlsConfig *tls.Config, opts Options, log *slog.Logger) (*Client, error)
 		log = slog.Default()
 	}
 
-	return &Client{
+	c := &Client{
 		tlsConfig:     tlsConfig,
 		opts:          opts,
 		log:           log,
 		setIfaceAddr:  tunnel.SetInterfaceAddress,
+		setIfaceAddr6: tunnel.SetInterfaceAddress6,
 		reapplyRoutes: tunnel.ReapplyRoutes,
 		removeRoutes:  tunnel.RemoveRoutes,
-	}, nil
+	}
+	if ops := opts.NetworkOps; ops != nil {
+		if ops.SetAddr != nil {
+			c.setIfaceAddr = ops.SetAddr
+		}
+		if ops.SetAddr6 != nil {
+			c.setIfaceAddr6 = ops.SetAddr6
+		}
+		if ops.ReapplyRoutes != nil {
+			c.reapplyRoutes = ops.ReapplyRoutes
+		}
+		if ops.RemoveRoutes != nil {
+			c.removeRoutes = ops.RemoveRoutes
+		}
+	}
+	return c, nil
 }
 
 // OptionsFromConfig строит параметры клиента из конфигурации.
@@ -250,9 +303,10 @@ func OptionsFromConfig(cfg *config.Config) (Options, error) {
 	opts.PostUp = cfg.Network.PostUp
 
 	// Защита от утечки IPv6: по умолчанию активна при полном туннеле
-	// (туннель IPv4-only — v6-трафик иначе уходил бы мимо VPN); явный
-	// block_ipv6 переопределяет поведение при любых маршрутах.
-	opts.BlockIPv6 = hasDefaultRoute(opts.Routes)
+	// (если сервер не выдаёт IPv6, v6-трафик иначе уходил бы мимо VPN);
+	// явный block_ipv6 переопределяет поведение при любых маршрутах.
+	opts.FullTunnel = hasDefaultRoute(opts.Routes)
+	opts.BlockIPv6 = opts.FullTunnel
 	if cfg.Network.BlockIPv6 != nil {
 		opts.BlockIPv6 = *cfg.Network.BlockIPv6
 	}
@@ -410,7 +464,7 @@ func (c *Client) restoreRoutesIfNeeded() {
 		return
 	}
 	tun := c.tunnel
-	cfg := c.interfaceConfig(c.ifaceAddr)
+	cfg := c.interfaceConfig(c.ifaceAddr, c.ifaceAddr6)
 	c.mu.Unlock()
 
 	if tun == nil {
@@ -470,7 +524,7 @@ func (c *Client) SetPaused(paused bool) {
 		// флаг выставляем под мьютексом для видимости в Run.
 		c.routesDown = c.tunnel != nil
 		tun := c.tunnel
-		cfg := c.interfaceConfig(c.ifaceAddr)
+		cfg := c.interfaceConfig(c.ifaceAddr, c.ifaceAddr6)
 		c.mu.Unlock()
 
 		if tun != nil {
@@ -512,6 +566,12 @@ func (c *Client) runOnce(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
+
+	// Новое соединение — новая нумерация отправлений сервера (она
+	// начинается заново после его перезапуска): сбрасываем прежний iter,
+	// иначе первый cert_update после рестарта сервера был бы отброшен
+	// как устаревший.
+	c.certIter.Store(0)
 
 	pc := protocol.NewProtocolConn(rawConn, protocol.ProtocolOptions{
 		EnableCompression: true,
@@ -632,6 +692,22 @@ func (c *Client) effectiveLocalIP() string {
 	return localIP(c.opts.LocalAddr)
 }
 
+// expectedAddrFor возвращает адрес клиента, соответствующий версии пакета:
+// для IPv6 — выданный сервером IPv6-адрес (пусто, если IPv6 в туннеле нет),
+// для IPv4 — выданный или конфиг-адрес. Используется анти-спуфингом:
+// сервер выдаёт клиенту оба адреса и ожидает source из их числа.
+func (c *Client) expectedAddrFor(pkt []byte) string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if pktVersion(pkt) == 6 {
+		return c.assignedIP6
+	}
+	if c.assignedIP != "" {
+		return c.assignedIP
+	}
+	return localIP(c.opts.LocalAddr)
+}
+
 // tunnelReader читает IP-пакеты из TUN и кладёт их в c.packets.
 // Запускается один раз на Run и живёт всё время работы клиента:
 // не зависит от соединений, поэтому переподключение не приводит
@@ -667,11 +743,22 @@ func (c *Client) sendLoop(pc *protocol.ProtocolConn) error {
 				c.log.Debug("tun->server", "len", len(pkt), "ver", pktVersion(pkt), "src", ipSrc(pkt), "dst", ipDst(pkt))
 			}
 			// Анти-спуфинг: исходящий пакет должен исходить от локального
-			// адреса клиента, иначе он отбрасывается.
-			expected := c.effectiveLocalIP()
-			if !srcMatches(pkt, expected) {
+			// адреса клиента (IPv4 или выданного IPv6), иначе он
+			// отбрасывается. Служебные source (link-local, ::, multicast) —
+			// это NDP/RS/DAD, сгенерированные ядром на самом TUN; они не
+			// принадлежат клиенту и в туннель не идут.
+			src := ipSrc(pkt)
+			if ignorablePacketSource(src) {
+				if c.log.Enabled(context.Background(), slog.LevelDebug) {
+					c.log.Debug("dropping interface-local packet", "src", src, "ver", pktVersion(pkt))
+				}
+				packetPool.Put(pkt)
+				continue
+			}
+			expected := c.expectedAddrFor(pkt)
+			if expected == "" || !srcMatches(pkt, expected) {
 				c.log.Warn("dropping packet with spoofed source",
-					"src", ipSrc(pkt), "expected", expected)
+					"src", src, "expected", expected)
 				packetPool.Put(pkt)
 				continue
 			}
@@ -699,9 +786,9 @@ func (c *Client) receiveLoop(pc *protocol.ProtocolConn) error {
 			c.log.Debug("server->tun", "len", len(packet), "ver", pktVersion(packet), "src", ipSrc(packet), "dst", ipDst(packet))
 		}
 		// Анти-спуфинг: входящий пакет должен быть адресован локальному
-		// адресу клиента, иначе он отбрасывается.
-		expected := c.effectiveLocalIP()
-		if !dstMatches(packet, expected) {
+		// адресу клиента (IPv4 или выданному IPv6), иначе он отбрасывается.
+		expected := c.expectedAddrFor(packet)
+		if expected == "" || !dstMatches(packet, expected) {
 			c.log.Warn("dropping packet addressed to another host",
 				"dst", ipDst(packet), "expected", expected)
 			continue
@@ -762,6 +849,18 @@ func srcMatches(pkt []byte, expected string) bool {
 	return src != "" && src == expected
 }
 
+// ignorablePacketSource сообщает, что source пакета — служебный адрес
+// (link-local, unspecified или multicast). Такие пакеты ядро генерирует
+// само на TUN-интерфейсе (NDP, router solicitation, DAD); к трафику
+// клиента они не относятся и в туннель не отправляются.
+func ignorablePacketSource(src string) bool {
+	ip := net.ParseIP(src)
+	if ip == nil {
+		return false
+	}
+	return ip.IsLinkLocalUnicast() || ip.IsUnspecified() || ip.IsMulticast()
+}
+
 // dstMatches возвращает true, если адрес назначения IP-пакета совпадает
 // с ожидаемым адресом. Пакеты с пустым или нераспознанным адресатом
 // не пропускаются.
@@ -813,13 +912,7 @@ func (c *Client) setupTUN() (tunnel.Tunnel, error) {
 	// (ReapplyRoutes при MsgAssignIP).
 	c.serverHost = serverHost
 
-	if err := tunnel.ConfigureInterface(tun.Name(), &tunnel.InterfaceConfig{
-		Address:    c.opts.LocalAddr,
-		MTU:        c.opts.MTU,
-		Routes:     c.opts.Routes,
-		ServerHost: serverHost,
-		BlockIPv6:  c.opts.BlockIPv6,
-	}); err != nil {
+	if err := tunnel.ConfigureInterface(tun.Name(), c.interfaceConfig(c.opts.LocalAddr, "")); err != nil {
 		_ = tun.Close()
 		return nil, fmt.Errorf("configure TUN: %w", err)
 	}
@@ -835,45 +928,60 @@ func (c *Client) setupTUN() (tunnel.Tunnel, error) {
 
 // runHook — платформозависимая реализация в hook_unix.go / hook_windows.go.
 
-// interfaceConfig собирает конфигурацию интерфейса для повторного применения
-// маршрутов после смены адреса (ReapplyRoutes при MsgAssignIP). Адрес —
-// выданный сервером; маршруты, блокировка IPv6 и host-маршрут к серверу —
-// из исходной конфигурации клиента.
-func (c *Client) interfaceConfig(addr string) *tunnel.InterfaceConfig {
-	return &tunnel.InterfaceConfig{
+// interfaceConfig собирает конфигурацию интерфейса для начальной настройки
+// и повторного применения маршрутов после смены адреса (ReapplyRoutes при
+// MsgAssignIP). Адреса — выданные сервером (пустые, если ещё не выданы);
+// маршруты, блокировка IPv6 и host-маршрут к серверу — из конфигурации
+// клиента. Если сервер выдал IPv6-адрес и туннель полный, маршрут ::/0
+// через туннель включается независимо от block_ipv6: IPv6-трафик должен
+// идти через VPN, а не мимо него.
+func (c *Client) interfaceConfig(addr, addr6 string) *tunnel.InterfaceConfig {
+	cfg := &tunnel.InterfaceConfig{
 		Address:    addr,
+		Address6:   addr6,
 		MTU:        c.opts.MTU,
 		Routes:     c.opts.Routes,
 		ServerHost: c.serverHost,
 		BlockIPv6:  c.opts.BlockIPv6,
 	}
+	if addr6 != "" && c.opts.FullTunnel {
+		cfg.BlockIPv6 = true
+	}
+	return cfg
 }
 
-// resolveServerHost возвращает IPv4-адрес VPN-сервера для исключения из
+// resolveServerHost возвращает IP-адрес VPN-сервера для исключения из
 // туннеля. Принимает "host:port" или голый адрес; hostname разрешается
-// через DNS. IPv6-адреса не возвращаются: туннель IPv4-only, трафик к
-// v6-серверу и так не попадает в туннель (исключение не требуется).
+// через DNS (предпочтение IPv4, иначе IPv6). Поддерживаются оба семейства:
+// при IPv6-транспорте и маршруте ::/0 в туннель хост-маршрут /128
+// обязателен, иначе соединение с сервером уйдёт в туннель (route loop).
 func resolveServerHost(addr string) (string, error) {
 	host := addr
 	if h, _, err := net.SplitHostPort(addr); err == nil {
 		host = h
 	}
 	if ip := net.ParseIP(host); ip != nil {
-		if v4 := ip.To4(); v4 != nil {
-			return v4.String(), nil
-		}
-		return "", fmt.Errorf("server host %q is IPv6, tunnel is IPv4-only", host)
+		return ip.String(), nil
 	}
 	ips, err := net.LookupIP(host)
 	if err != nil {
 		return "", fmt.Errorf("resolve server host %q: %w", host, err)
 	}
+	var v6 string
 	for _, ip := range ips {
 		if v4 := ip.To4(); v4 != nil {
 			return v4.String(), nil
 		}
+		if v6 == "" {
+			if v := ip.To16(); v != nil {
+				v6 = v.String()
+			}
+		}
 	}
-	return "", fmt.Errorf("resolve server host %q: no IPv4 addresses", host)
+	if v6 != "" {
+		return v6, nil
+	}
+	return "", fmt.Errorf("resolve server host %q: no IP addresses", host)
 }
 
 // hasDefaultRoute возвращает true, если маршруты содержат маршрут

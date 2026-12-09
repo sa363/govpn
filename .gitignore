@@ -33,6 +33,7 @@ router/
 configs/client.yaml
 configs/server.yaml
 deploy/keenetic/client.yaml
+deploy/docker/docker-compose.yml
 
 # --- IDE ---
 .idea/

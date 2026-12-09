@@ -7,16 +7,11 @@ import (
 	"encoding/pem"
 	"errors"
 	"fmt"
-	"sync/atomic"
 	"time"
 
 	"vpn/internal/protocol"
 	"vpn/pkg/crypto"
 )
-
-// certIter хранит порядковый номер последнего применённого обновления
-// сертификатов. Защищает от повторного применения устаревшего кадра.
-var certIter atomic.Uint64
 
 // onControl обрабатывает управляющие сообщения сервера:
 //   - MsgCertUpdate — валидирует и применяет новый комплект сертификатов,
@@ -34,7 +29,7 @@ func (c *Client) onControl(msgType byte, body []byte) error {
 		}
 
 		// Игнорируем устаревшие/повторные обновления.
-		if update.Iter <= certIter.Load() {
+		if update.Iter <= c.certIter.Load() {
 			c.log.Warn("ignoring stale cert update", "iter", update.Iter)
 			return nil
 		}
@@ -42,7 +37,7 @@ func (c *Client) onControl(msgType byte, body []byte) error {
 		if err := c.applyCertUpdate(update); err != nil {
 			return err
 		}
-		certIter.Store(update.Iter)
+		c.certIter.Store(update.Iter)
 		c.log.Info("certificates updated", "iter", update.Iter)
 
 		// Подтверждаем применение.
@@ -65,7 +60,7 @@ func (c *Client) onControl(msgType byte, body []byte) error {
 		if err != nil {
 			return fmt.Errorf("client: bad assigned IP: %w", err)
 		}
-		return c.applyAssignedIP(assign.IP, assign.Mask)
+		return c.applyAssignedIP(assign.IP, assign.Mask, assign.IP6, assign.Mask6)
 
 	default:
 		c.log.Warn("unknown control message", "type", msgType)
@@ -73,31 +68,51 @@ func (c *Client) onControl(msgType byte, body []byte) error {
 	}
 }
 
-// applyAssignedIP применяет адрес, назначенный сервером (MsgAssignIP):
-// сохраняет его как эффективный адрес клиента и, если он отличается от
-// текущего адреса TUN-интерфейса, переустанавливает адрес интерфейса
+// applyAssignedIP применяет адреса, назначенные сервером (MsgAssignIP):
+// сохраняет их как эффективные адреса клиента и, если они отличаются от
+// текущих адресов TUN-интерфейса, переустанавливает адреса интерфейса
 // и восстанавливает его маршруты (на Windows смена адреса через netsh
 // сносит статические маршруты интерфейса, включая default через туннель).
 // При совпадении (выдан адрес, совпадающий с конфиг-адресом) интерфейс
 // не трогается — обычный случай без побочных сетевых операций.
-func (c *Client) applyAssignedIP(ip string, mask int) error {
+//
+// ip6 пуст, если IPv6 в туннеле не используется (сервер без network.subnet6):
+// тогда IPv6-адрес интерфейсу не назначается.
+func (c *Client) applyAssignedIP(ip string, mask int, ip6 string, mask6 int) error {
 	addr := fmt.Sprintf("%s/%d", ip, mask)
+	var addr6 string
+	if ip6 != "" {
+		if mask6 <= 0 {
+			return fmt.Errorf("client: assigned IPv6 %s without prefix length", ip6)
+		}
+		addr6 = fmt.Sprintf("%s/%d", ip6, mask6)
+	}
 
 	c.mu.Lock()
 	c.assignedIP = ip
-	unchanged := c.ifaceAddr == addr
+	c.assignedIP6 = ip6
+	unchanged4 := c.ifaceAddr == addr
+	changed6 := addr6 != "" && c.ifaceAddr6 != addr6
 	c.mu.Unlock()
 
-	if unchanged {
-		c.log.Info("server assigned IP (matches interface)", "ip", ip, "mask", mask)
+	if unchanged4 && !changed6 {
+		c.log.Info("server assigned IP (matches interface)", "ip", ip, "mask", mask, "ip6", ip6)
 		return nil
 	}
 
 	if c.tunnel == nil {
 		return errors.New("client: tunnel not initialized")
 	}
-	if err := c.setIfaceAddr(c.tunnel.Name(), addr); err != nil {
-		return fmt.Errorf("client: set assigned address %s: %w", addr, err)
+
+	if !unchanged4 {
+		if err := c.setIfaceAddr(c.tunnel.Name(), addr); err != nil {
+			return fmt.Errorf("client: set assigned address %s: %w", addr, err)
+		}
+	}
+	if changed6 {
+		if err := c.setIfaceAddr6(c.tunnel.Name(), addr6); err != nil {
+			return fmt.Errorf("client: set assigned IPv6 address %s: %w", addr6, err)
+		}
 	}
 
 	// Восстанавливаем маршруты интерфейса: netsh set address source=static
@@ -106,15 +121,18 @@ func (c *Client) applyAssignedIP(ip string, mask int) error {
 	// ifaceAddr фиксируем только после успеха: при ошибке соединение
 	// оборвётся (ошибка OnControl → reconnect), и переподключение повторит
 	// смену адреса и восстановление маршрутов заново.
-	if err := c.reapplyRoutes(c.tunnel.Name(), c.interfaceConfig(addr)); err != nil {
+	if err := c.reapplyRoutes(c.tunnel.Name(), c.interfaceConfig(addr, addr6)); err != nil {
 		return fmt.Errorf("client: reapply routes after address change: %w", err)
 	}
 
 	c.mu.Lock()
 	c.ifaceAddr = addr
+	if addr6 != "" {
+		c.ifaceAddr6 = addr6
+	}
 	c.mu.Unlock()
 
-	c.log.Info("server assigned IP", "ip", ip, "mask", mask)
+	c.log.Info("server assigned IP", "ip", ip, "mask", mask, "ip6", ip6)
 	return nil
 }
 

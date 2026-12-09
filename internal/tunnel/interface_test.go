@@ -148,13 +148,54 @@ func TestExcludeHostFromTunnelNoDefault(t *testing.T) {
 }
 
 // TestExcludeHostFromTunnelPure: чистые ветки без netlink — невалидный
-// адрес и IPv6 (пропуск).
+// адрес; для IPv6 без маршрута по умолчанию исключать некуда.
 func TestExcludeHostFromTunnelPure(t *testing.T) {
+	m := &netlinkMock{}
+	m.install(t)
+
 	if err := excludeHostFromTunnel("tun0", "not-an-ip"); err == nil {
 		t.Fatal("expected error for invalid host")
 	}
-	if err := excludeHostFromTunnel("tun0", "2001:db8::1"); err != nil {
-		t.Fatalf("IPv6 should be skipped (tunnel is v4-only): %v", err)
+	if err := excludeHostFromTunnel("tun0", "2001:db8::1"); err == nil {
+		t.Fatal("expected error when no IPv6 default route exists")
+	}
+}
+
+// TestExcludeHostFromTunnelIPv6: для IPv6-сервера создаётся хост-маршрут
+// /128 через физический интерфейс — без него маршрут ::/0 в туннель
+// «съел» бы соединение с сервером.
+func TestExcludeHostFromTunnelIPv6(t *testing.T) {
+	m := &netlinkMock{
+		links: map[int]netlink.Link{
+			1: &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "eth0"}},
+			2: &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "tun0"}},
+		},
+		routes: []netlink.Route{
+			{Dst: nil, Gw: net.ParseIP("fe80::1"), LinkIndex: 1}, // физический default v6
+			{Dst: nil, LinkIndex: 2},                             // туннельный default v6
+			{Dst: &net.IPNet{IP: net.ParseIP("fd00:88::"), Mask: net.CIDRMask(64, 128)}, LinkIndex: 2}, // не default
+		},
+	}
+	m.install(t)
+
+	if err := excludeHostFromTunnel("tun0", "2a0d:6c2:16::11c"); err != nil {
+		t.Fatalf("excludeHostFromTunnel v6: %v", err)
+	}
+	if len(m.adds) != 1 {
+		t.Fatalf("route add calls = %d, want 1", len(m.adds))
+	}
+	r := m.adds[0]
+	if r.Dst == nil || r.Dst.IP.String() != "2a0d:6c2:16::11c" || r.Dst.Mask.String() != "ffffffffffffffffffffffffffffffff" {
+		t.Fatalf("unexpected dst: %v", r.Dst)
+	}
+	if r.LinkIndex != 1 {
+		t.Fatalf("link index = %d, want 1 (physical eth0)", r.LinkIndex)
+	}
+	if r.Gw == nil || r.Gw.String() != "fe80::1" {
+		t.Fatalf("gw = %v, want fe80::1", r.Gw)
+	}
+	if r.Scope != netlink.SCOPE_UNIVERSE {
+		t.Fatalf("scope = %d, want %d (universe)", r.Scope, netlink.SCOPE_UNIVERSE)
 	}
 }
 

@@ -77,6 +77,12 @@ func newAssignTestClient(t *testing.T) (*Client, *fakeTUN, *[]string, *sync.Mute
 		mu.Unlock()
 		return nil
 	}
+	c.setIfaceAddr6 = func(name, addr string) error {
+		mu.Lock()
+		calls = append(calls, "v6:"+addr)
+		mu.Unlock()
+		return nil
+	}
 
 	rr := &reapplyRecorder{}
 	c.reapplyRoutes = func(name string, cfg *tunnel.InterfaceConfig) error {
@@ -102,7 +108,7 @@ func TestEffectiveLocalIPBeforeAssign(t *testing.T) {
 func TestApplyAssignedIPDifferent(t *testing.T) {
 	c, tun, calls, mu, rr := newAssignTestClient(t)
 
-	if err := c.applyAssignedIP("10.0.0.2", 24); err != nil {
+	if err := c.applyAssignedIP("10.0.0.2", 24, "", 0); err != nil {
 		t.Fatalf("applyAssignedIP: %v", err)
 	}
 
@@ -150,10 +156,10 @@ func TestApplyAssignedIPDifferent(t *testing.T) {
 func TestApplyAssignedIPIdempotent(t *testing.T) {
 	c, _, calls, mu, rr := newAssignTestClient(t)
 
-	if err := c.applyAssignedIP("10.0.0.2", 24); err != nil {
+	if err := c.applyAssignedIP("10.0.0.2", 24, "", 0); err != nil {
 		t.Fatalf("applyAssignedIP: %v", err)
 	}
-	if err := c.applyAssignedIP("10.0.0.2", 24); err != nil {
+	if err := c.applyAssignedIP("10.0.0.2", 24, "", 0); err != nil {
 		t.Fatalf("applyAssignedIP (2nd): %v", err)
 	}
 
@@ -172,7 +178,7 @@ func TestApplyAssignedIPIdempotent(t *testing.T) {
 func TestApplyAssignedIPMatchesConfig(t *testing.T) {
 	c, _, calls, mu, rr := newAssignTestClient(t)
 
-	if err := c.applyAssignedIP("10.0.0.10", 24); err != nil {
+	if err := c.applyAssignedIP("10.0.0.10", 24, "", 0); err != nil {
 		t.Fatalf("applyAssignedIP: %v", err)
 	}
 
@@ -195,4 +201,77 @@ func buildIPv4(src, dst string) []byte {
 	copy(pkt[12:16], net.ParseIP(src).To4())
 	copy(pkt[16:20], net.ParseIP(dst).To4())
 	return pkt
+}
+
+// TestApplyAssignedIPv6Different: сервер выдал IPv6-адрес — клиент
+// назначает его интерфейсу, восстанавливает маршруты и принимает пакеты
+// с нового адреса.
+func TestApplyAssignedIPv6Different(t *testing.T) {
+	c, _, calls, mu, rr := newAssignTestClient(t)
+
+	if err := c.applyAssignedIP("10.0.0.10", 24, "fd00:88::2", 64); err != nil {
+		t.Fatalf("applyAssignedIP: %v", err)
+	}
+
+	// IPv4 не менялся (совпал с конфиг-адресом) — трогаем только IPv6.
+	mu.Lock()
+	if len(*calls) != 1 || (*calls)[0] != "v6:fd00:88::2/64" {
+		t.Fatalf("address calls = %v, want [v6:fd00:88::2/64]", *calls)
+	}
+	mu.Unlock()
+
+	if rr.len() != 1 || rr.at(0) != "vpnclient0:10.0.0.10/24" {
+		t.Fatalf("reapplyRoutes calls = %d, want [vpnclient0:10.0.0.10/24]", rr.len())
+	}
+
+	// Пакет с IPv6-source проходит анти-спуфинг, с чужим — нет.
+	pkt := buildIPv6("fd00:88::2", "2001:db8::1")
+	if got := c.expectedAddrFor(pkt); got != "fd00:88::2" {
+		t.Fatalf("expectedAddrFor(v6) = %q, want fd00:88::2", got)
+	}
+	if !srcMatches(pkt, c.expectedAddrFor(pkt)) {
+		t.Fatal("IPv6 source must match assigned address")
+	}
+	other := buildIPv6("fd00:88::3", "2001:db8::1")
+	if srcMatches(other, c.expectedAddrFor(other)) {
+		t.Fatal("foreign IPv6 source must not match")
+	}
+
+	// IPv6-адрес, выданный повторно, интерфейс не трогает.
+	if err := c.applyAssignedIP("10.0.0.10", 24, "fd00:88::2", 64); err != nil {
+		t.Fatalf("applyAssignedIP (2nd): %v", err)
+	}
+	if rr.len() != 1 {
+		t.Fatalf("reapplyRoutes calls = %d, want 1 (idempotent)", rr.len())
+	}
+}
+
+// buildIPv6 собирает минимальный IPv6-пакет с заданными src/dst.
+func buildIPv6(src, dst string) []byte {
+	pkt := make([]byte, 40)
+	pkt[0] = 0x60
+	copy(pkt[8:24], net.ParseIP(src).To16())
+	copy(pkt[24:40], net.ParseIP(dst).To16())
+	return pkt
+}
+
+// TestIgnorablePacketSource: служебные source (link-local, ::, multicast)
+// отбрасываются без предупреждения как трафик самого интерфейса.
+func TestIgnorablePacketSource(t *testing.T) {
+	cases := []struct {
+		src  string
+		want bool
+	}{
+		{"fe80::1", true},
+		{"::", true},
+		{"ff02::1", true},
+		{"fd00:88::2", false},
+		{"10.88.0.2", false},
+		{"", false},
+	}
+	for _, tc := range cases {
+		if got := ignorablePacketSource(tc.src); got != tc.want {
+			t.Errorf("ignorablePacketSource(%q) = %v, want %v", tc.src, got, tc.want)
+		}
+	}
 }

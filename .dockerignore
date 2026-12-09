@@ -1,0 +1,14 @@
+# Что не отправлять в контекст сборки (docker build).
+# Пути с ведущим «/» якорятся к корню контекста: без него шаблон вида
+# «router» вырезал бы и internal/router.
+/.git
+/.gitignore
+/bin
+/certs
+/router
+/.opencode
+/configs/server.yaml
+/configs/client.yaml
+/deploy/keenetic/client.yaml
+/deploy/openwrt/out
+*.log

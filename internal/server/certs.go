@@ -93,27 +93,39 @@ func (s *Server) PushCerts() error {
 }
 
 // pushLeafCerts выпускает и рассылает клиентские листовые сертификаты
-// подключённым клиентам от текущего CA. Предполагается, что store уже
-// перечитан (см. ReloadCerts/Rotate/PushCerts).
+// всем подключённым клиентам. Предполагается, что store уже перечитан
+// (см. ReloadCerts/Rotate/PushCerts).
 func (s *Server) pushLeafCerts() error {
-	// 1. Читаем CA и ключ для выпуска листовых сертификатов.
-	caCert, caKey, err := loadCAKey(s.cfg.CAFile, s.cfg.CAKeyFile)
-	if err != nil {
-		return err
-	}
-
-	validity := s.cfg.LeafValidity
-	if validity <= 0 {
-		validity = crypto.DefaultLeafValidity
-	}
-
-	// 2. Снимаем снимок клиентов под мьютексом, рассылаем вне его.
+	// Снимаем снимок клиентов под мьютексом, рассылаем вне его.
 	s.mu.Lock()
 	clients := make([]*clientConn, 0, len(s.clients))
 	for _, c := range s.clients {
 		clients = append(clients, c)
 	}
 	s.mu.Unlock()
+	return s.pushLeafCertsTo(clients)
+}
+
+// pushLeafCertsTo выпускает новые листовые сертификаты и рассылает их
+// указанным клиентам (всем или только тем, у кого сертификат истекает).
+func (s *Server) pushLeafCertsTo(clients []*clientConn) error {
+	if s.store == nil {
+		return errors.New("server: cert store is not set (SetCertStore)")
+	}
+	if !s.cfg.CertPushEnabled() {
+		return errors.New("server: cert_push is disabled in config")
+	}
+	if s.cfg.CAKeyFile == "" {
+		return errors.New("server: ca_key_file is required for cert push")
+	}
+
+	// 1. Читаем CA и ключ для выпуска листовых сертификатов.
+	caCert, caKey, err := loadCAKey(s.cfg.CAFile, s.cfg.CAKeyFile)
+	if err != nil {
+		return err
+	}
+
+	validity := s.clientLeafValidity()
 
 	iter := s.push.iter.Add(1)
 	pushed := 0
@@ -163,6 +175,143 @@ func (s *Server) pushLeafCerts() error {
 		go s.scheduleReconnect(clients, iter)
 	}
 	return nil
+}
+
+// leafValidity — срок серверного листа, выпускаемого при самопродлении.
+func (s *Server) leafValidity() time.Duration {
+	if s.cfg.LeafValidity > 0 {
+		return s.cfg.LeafValidity
+	}
+	return crypto.DefaultLeafValidity
+}
+
+// clientLeafValidity — срок клиентских листов, выпускаемых cert_push.
+// По умолчанию 30 дней: клиент может быть офлайн дольше серверного листа.
+// От leaf_validity не зависит — тот задаёт срок только серверного листа.
+func (s *Server) clientLeafValidity() time.Duration {
+	if s.cfg.ClientLeafValidity > 0 {
+		return s.cfg.ClientLeafValidity
+	}
+	return crypto.DefaultClientLeafValidity
+}
+
+// renewThreshold — за сколько до истечения продлевать сертификат.
+// По умолчанию — треть срока: серверный лист на 24ч продлевается после
+// 16ч работы, клиентский на 30 дней — после 20 дней.
+func (s *Server) renewThreshold(validity time.Duration) time.Duration {
+	if s.renewBefore > 0 {
+		return s.renewBefore
+	}
+	return validity / 3
+}
+
+// certNeedsRenewal сообщает, истекает ли сертификат в пределах порога
+// продления. Нулевое время (срок неизвестен) не продлевается.
+func (s *Server) certNeedsRenewal(notAfter time.Time, validity time.Duration) bool {
+	if notAfter.IsZero() {
+		return false
+	}
+	return time.Until(notAfter) <= s.renewThreshold(validity)
+}
+
+// autoRenewCerts продлевает листовые сертификаты по сроку действия, даже
+// если файлы на диске не менялись. Без этого после 24 часов (срок листа
+// по умолчанию) сервер предъявлял бы истёкший сертификат, а клиентские
+// сертификаты отвергались бы на handshake — соединение не восстановилось бы.
+func (s *Server) autoRenewCerts() {
+	if err := s.renewServerCertIfNeeded(); err != nil {
+		s.log.Warn("auto-renew server certificate failed", "error", err)
+	}
+	if err := s.renewClientCertsIfNeeded(); err != nil {
+		s.log.Warn("auto-renew client certificates failed", "error", err)
+	}
+}
+
+// renewServerCertIfNeeded перевыпускает собственный серверный сертификат
+// от текущего CA с прежними SAN, если до истечения осталось меньше порога.
+// Требует ca_key_file: без ключа CA продлить сертификат невозможно.
+func (s *Server) renewServerCertIfNeeded() error {
+	if s.store == nil {
+		return nil
+	}
+	leaf := s.store.LeafCertificate()
+	if leaf == nil || !s.certNeedsRenewal(leaf.NotAfter, s.leafValidity()) {
+		return nil
+	}
+	if s.cfg.CAKeyFile == "" {
+		// Без ключа CA перевыпуск невозможен; предупреждение выводится
+		// один раз при старте, а не на каждом тике.
+		return nil
+	}
+
+	caCert, caKey, err := loadCAKey(s.cfg.CAFile, s.cfg.CAKeyFile)
+	if err != nil {
+		return err
+	}
+
+	validity := s.leafValidity()
+	cert, err := crypto.GenerateServerCertSANs(
+		caCert, caKey, leaf.Subject.CommonName, leaf.DNSNames, leaf.IPAddresses, validity)
+	if err != nil {
+		return fmt.Errorf("generate server cert: %w", err)
+	}
+	certPEM, keyPEM, err := crypto.CertToPEM(cert)
+	if err != nil {
+		return fmt.Errorf("serialize server cert: %w", err)
+	}
+	if err := s.store.ApplyLeaf(certPEM, keyPEM); err != nil {
+		return fmt.Errorf("write renewed server cert: %w", err)
+	}
+
+	s.log.Info("server certificate auto-renewed",
+		"cn", leaf.Subject.CommonName,
+		"validity", validity.String())
+	return nil
+}
+
+// renewClientCertsIfNeeded рассылает новые листы подключённым клиентам,
+// чей сертификат истекает в пределах порога продления.
+func (s *Server) renewClientCertsIfNeeded() error {
+	if !s.cfg.CertPushEnabled() || s.cfg.CAKeyFile == "" {
+		return nil
+	}
+
+	expiring := s.expiringClients()
+	if len(expiring) == 0 {
+		return nil
+	}
+	return s.pushLeafCertsTo(expiring)
+}
+
+// expiringClients возвращает снимок подключённых клиентов, чей сертификат
+// пора продлить.
+func (s *Server) expiringClients() []*clientConn {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	expiring := make([]*clientConn, 0)
+	for _, cc := range s.clients {
+		if s.certNeedsRenewal(cc.certNotAfter, s.clientLeafValidity()) {
+			expiring = append(expiring, cc)
+		}
+	}
+	return expiring
+}
+
+// renewClientCertOnConnect выдаёт свежий лист клиенту, который подключился
+// с сертификатом, близким к истечению (например, после долгого офлайна).
+// Выполняется в отдельной горутине, чтобы не задерживать handshake.
+func (s *Server) renewClientCertOnConnect(cc *clientConn) {
+	if !s.cfg.CertPushEnabled() || s.cfg.CAKeyFile == "" {
+		return
+	}
+	if !s.certNeedsRenewal(cc.certNotAfter, s.clientLeafValidity()) {
+		return
+	}
+	go func() {
+		if err := s.pushLeafCertsTo([]*clientConn{cc}); err != nil {
+			s.log.Warn("renew client cert on connect failed", "client", cc.id, "error", err)
+		}
+	}()
 }
 
 // scheduleReconnect ждёт, пока клиенты подтвердят применение обновления
@@ -223,7 +372,11 @@ func (s *Server) watchCerts() {
 				if err := s.Rotate(); err != nil {
 					s.log.Warn("auto cert rotation failed", "error", err)
 				}
+				continue
 			}
+			// Файлы не менялись, но срок листовых сертификатов мог
+			// подойти к концу — продлеваем их самостоятельно.
+			s.autoRenewCerts()
 		}
 	}
 }

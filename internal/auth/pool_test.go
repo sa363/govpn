@@ -92,3 +92,40 @@ func TestNextIP(t *testing.T) {
 		}
 	}
 }
+
+// TestIPPoolIPv6 проверяет пул IPv6: шлюз не выдаётся, «широковещательного»
+// адреса в IPv6 нет, поэтому последний адрес подсети доступен клиентам.
+func TestIPPoolIPv6(t *testing.T) {
+	_, subnet, _ := net.ParseCIDR("fd00:88::/126")
+	pool := NewIPPool(subnet, net.ParseIP("fd00:88::1"))
+
+	first, err := pool.Acquire()
+	if err != nil {
+		t.Fatalf("Acquire #1: %v", err)
+	}
+	if !first.Equal(net.ParseIP("fd00:88::2")) {
+		t.Fatalf("first = %s, want fd00:88::2", first)
+	}
+
+	// ::3 — адрес с единичными битами хоста: в IPv6 он не зарезервирован.
+	second, err := pool.Acquire()
+	if err != nil {
+		t.Fatalf("Acquire #2: %v", err)
+	}
+	if !second.Equal(net.ParseIP("fd00:88::3")) {
+		t.Fatalf("second = %s, want fd00:88::3", second)
+	}
+
+	if _, err := pool.Acquire(); err != ErrPoolExhausted {
+		t.Fatalf("expected ErrPoolExhausted, got %v", err)
+	}
+
+	pool.Release(second)
+	again, err := pool.Acquire()
+	if err != nil {
+		t.Fatalf("Acquire after release: %v", err)
+	}
+	if !again.Equal(second) {
+		t.Fatalf("reissued = %s, want %s", again, second)
+	}
+}
