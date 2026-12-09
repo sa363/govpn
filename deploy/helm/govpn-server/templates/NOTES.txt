@@ -1,0 +1,13 @@
+govpn-server установлен.
+
+Проверка:
+  kubectl -n {{ .Release.Namespace }} get pods -l app.kubernetes.io/instance={{ .Release.Name }}
+  kubectl -n {{ .Release.Namespace }} logs -l app.kubernetes.io/instance={{ .Release.Name }} --tail=20
+  kubectl -n {{ .Release.Namespace }} get certificate,tlsroute
+
+Снаружи (после выпуска сертификата):
+  openssl s_client -connect {{ .Values.gateway.hostname }}:443 \
+    -servername {{ .Values.gateway.hostname }} -alpn h2 </dev/null 2>&1 | \
+    grep -E 'subject=|ALPN|Verify return'
+
+Клиентский конфиг: server_addr {{ .Values.gateway.hostname }}:443, tls.server_ca: "system".

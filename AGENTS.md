@@ -45,9 +45,9 @@ README и docs — на русском.
 - `pkg/`: `crypto` (PKI), `logger` (slog). `scripts/`: `genca`, `genserver`,
   `genclient`, `revoke`.
 - `configs/*.example` — единственные конфиги в git; реальные `*.yaml` в gitignore.
-- `deploy/` — systemd, Docker-образ сервера (`deploy/docker`), HAProxy
-  L4-проброс, пакеты/init для OpenWrt и Keenetic; `e2e/` — Linux Docker;
-  `docs/plans/` — планы крупных работ (Keenetic и т.п.).
+- `deploy/` — systemd, Docker-образ и Helm-чарт сервера (`deploy/helm`),
+  HAProxy L4-проброс, пакеты/init для OpenWrt и Keenetic; `e2e/` — Linux
+  Docker; `docs/plans/` — планы крупных работ (Keenetic и т.п.).
 - В gitignore: `certs/`, `configs/*.yaml`, `deploy/keenetic/client.yaml`,
   `deploy/openwrt/out/`, `bin/`, `router/`, `.opencode/`.
 
@@ -79,6 +79,11 @@ README и docs — на русском.
   mTLS при этом не меняется. Для ACME-сертификата на сервере
   `cert_auto_renew: false` (иначе сервер перевыпустит лист от приватного CA);
   перечитывание файлов по mtime и `cert_push` клиентских листов остаются.
+- k3s/Helm (`deploy/helm/govpn-server`): под с `hostNetwork` и TUN, на шлюзе
+  нужен листенер `protocol: TLS`, `tls.mode: Passthrough` — `HTTPS/Terminate`
+  обрывает mTLS. Если на узле есть системный haproxy на `[::]:443`, IPv6
+  может уходить в его fallback (чужой сертификат): нужен SNI-маршрут
+  `v1.kurtc.ru → 127.0.0.1:9444`.
 - Ротация: сервер следит за `server.crt`/`ca.crt` (`cert_watch_interval`, по
   умолчанию 10m) и **сам продлевает** свои и клиентские листы по `NotAfter`
   (за треть срока), для чего нужен `ca.key`; `cert_push` (включён по

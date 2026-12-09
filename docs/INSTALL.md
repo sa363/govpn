@@ -516,10 +516,14 @@ network:
 
 ## 11. Установка как systemd-сервисов
 
-> Альтернатива — запуск сервера в Docker: `make docker-build`, затем
-> контейнер с `--network host`, `/dev/net/tun` и `NET_ADMIN`. См.
-> `deploy/docker/README.md`. Форвардинг в этом случае включается на хосте
-> (`deploy/docker/90-vpn.conf`), а не сервером из контейнера.
+> Альтернативы: запуск сервера в Docker (`make docker-build`, контейнер с
+> `--network host`, `/dev/net/tun`, `NET_ADMIN` — см.
+> `deploy/docker/README.md`) и в k3s через Helm-чарт
+> `deploy/helm/govpn-server` (под с hostNetwork и TUN, публичный
+> сертификат от cert-manager, Gateway API в режиме TLS passthrough — см.
+> `deploy/helm/govpn-server/README.md`). В обоих случаях форвардинг
+> включается на хосте (`deploy/docker/90-vpn.conf`), а не сервером из
+> контейнера.
 
 ### 11.1. Установка файлов
 

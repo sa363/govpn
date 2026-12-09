@@ -1,7 +1,8 @@
 # Systemd unit файлы
 
 Юниты для запуска VPN-сервера и клиента как systemd-сервисов.
-Для запуска сервера в Docker см. [docker/README.md](docker/README.md).
+Для запуска сервера в Docker см. [docker/README.md](docker/README.md),
+в k3s — [helm/govpn-server/README.md](helm/govpn-server/README.md).
 
 ## Установка
 

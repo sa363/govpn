@@ -43,7 +43,7 @@ scripts/
   genclient/         генерация клиентского сертификата
   revoke/            отзыв сертификата по серийному номеру
 e2e/                 Docker-окружение для сквозного тестирования
-deploy/              systemd unit файлы, Docker-образ сервера и инструкции
+deploy/              systemd, Docker-образ и Helm-чарт сервера, инструкции
 ```
 
 ## Требования
@@ -362,6 +362,21 @@ Docker E2E поднимает два контейнера (`vpn-server`, `vpn-cl
 `--network host`, `/dev/net/tun` и `NET_ADMIN`; конфиг и PKI монтируются из
 `/etc/vpn`. Подробности, compose-пример и настройка sysctl —
 `deploy/docker/README.md`.
+
+### Запуск в k3s (Helm)
+
+Чарт `deploy/helm/govpn-server` запускает сервер подом с `hostNetwork`,
+TUN и `NET_ADMIN`, а публичный сертификат выпускает cert-manager (ACME) и
+монтирует в под. Наружу — домен на 443 через Gateway API в режиме
+**TLS passthrough** (mTLS остаётся сквозным). Пример установки:
+
+```bash
+helm upgrade --install govpn deploy/helm/govpn-server -n default \
+  -f deploy/helm/govpn-server/values.vdska.yaml
+```
+
+Подробности (passthrough-листенер, Secret приватного CA, sysctl,
+импорт образа в containerd, проверка) — `deploy/helm/govpn-server/README.md`.
 
 ## Документация
 

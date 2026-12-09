@@ -1,0 +1,110 @@
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: {{ include "govpn.fullname" . }}
+  labels:
+    {{- include "govpn.labels" . | nindent 4 }}
+spec:
+  replicas: {{ .Values.replicaCount }}
+  # hostNetwork + TUN: два пода на одном узле конфликтуют за порт и tun0.
+  strategy:
+    type: Recreate
+  selector:
+    matchLabels:
+      {{- include "govpn.selectorLabels" . | nindent 6 }}
+  template:
+    metadata:
+      labels:
+        {{- include "govpn.selectorLabels" . | nindent 8 }}
+      annotations:
+        # Конфиг читается только при старте: правка values должна
+        # перезапускать под.
+        checksum/config: {{ include (print $.Template.BasePath "/configmap.yaml") . | sha256sum }}
+        {{- with .Values.podAnnotations }}
+        {{- toYaml . | nindent 8 }}
+        {{- end }}
+    spec:
+      {{- with .Values.imagePullSecrets }}
+      imagePullSecrets:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      # Сервер создаёт TUN и настраивает iptables на хосте: без hostNetwork
+      # пакеты из tun не попадут в маршрутизацию хоста.
+      hostNetwork: true
+      dnsPolicy: ClusterFirstWithHostNet
+      {{- with .Values.nodeSelector }}
+      nodeSelector:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      {{- with .Values.tolerations }}
+      tolerations:
+        {{- toYaml . | nindent 8 }}
+      {{- end }}
+      securityContext:
+        runAsUser: 0
+        runAsGroup: 0
+      containers:
+        - name: vpn-server
+          image: "{{ .Values.image.repository }}:{{ .Values.image.tag }}"
+          imagePullPolicy: {{ .Values.image.pullPolicy }}
+          env:
+            - name: VPN_CONFIG
+              value: /etc/govpn/server.yaml
+          ports:
+            - name: vpn
+              containerPort: {{ .Values.service.port }}
+              protocol: TCP
+          securityContext:
+            allowPrivilegeEscalation: false
+            readOnlyRootFilesystem: true
+            capabilities:
+              drop: ["ALL"]
+              add: ["NET_ADMIN", "NET_RAW"]
+          # VPN-сервер не отвечает по HTTP: tcp-проба открывает соединение и
+          # закрывает его без TLS, из-за чего в лог каждый раз пишется
+          # "TLS handshake failed ... EOF". Поэтому только startup-проба
+          # (один раз), а перезапуск при падении процесса делает kubelet.
+          startupProbe:
+            tcpSocket:
+              port: vpn
+            periodSeconds: 5
+            failureThreshold: 12
+          resources:
+            {{- toYaml .Values.resources | nindent 12 }}
+          volumeMounts:
+            - name: config
+              mountPath: /etc/govpn
+              readOnly: true
+            - name: pki
+              mountPath: /etc/govpn/pki
+              readOnly: true
+            - name: tls
+              mountPath: /etc/govpn/tls
+              readOnly: true
+            # iptables/ip6tables пишут /run/xtables.lock.
+            - name: run
+              mountPath: /run
+            - name: tmp
+              mountPath: /tmp
+            - name: tun
+              mountPath: {{ .Values.tunDevice }}
+      volumes:
+        - name: config
+          configMap:
+            name: {{ include "govpn.fullname" . }}-config
+        - name: pki
+          secret:
+            secretName: {{ .Values.pki.existingSecret }}
+            defaultMode: 0400
+        - name: tls
+          secret:
+            secretName: {{ .Values.tls.secretName }}
+            defaultMode: 0440
+        - name: run
+          emptyDir: {}
+        - name: tmp
+          emptyDir: {}
+        - name: tun
+          hostPath:
+            path: {{ .Values.tunDevice }}
+            type: CharDevice

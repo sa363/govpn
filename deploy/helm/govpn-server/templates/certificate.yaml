@@ -1,0 +1,27 @@
+{{- if .Values.certificate.create }}
+# Публичный сертификат для сервера. cert-manager выпускает его через ACME
+# HTTP-01 на общем Gateway (порт 80): аннотации ниже указывают, куда
+# прикреплять challenge-HTTPRoute.
+# Сертификат монтируется в под (Secret tls.secretName) и используется
+# напрямую VPN-сервером; на шлюзе TLS не терминируется.
+apiVersion: cert-manager.io/v1
+kind: Certificate
+metadata:
+  name: {{ include "govpn.fullname" . }}-tls
+  labels:
+    {{- include "govpn.labels" . | nindent 4 }}
+  annotations:
+    acme.cert-manager.io/http01-parentrefkind: {{ .Values.certificate.http01ParentRef.kind }}
+    acme.cert-manager.io/http01-parentrefname: {{ .Values.certificate.http01ParentRef.name }}
+spec:
+  secretName: {{ .Values.tls.secretName }}
+  dnsNames:
+    - {{ .Values.gateway.hostname | quote }}
+  issuerRef:
+    name: {{ .Values.certificate.issuerRef.name }}
+    kind: {{ .Values.certificate.issuerRef.kind }}
+    group: {{ .Values.certificate.issuerRef.group }}
+  usages:
+    - digital signature
+    - key encipherment
+{{- end }}

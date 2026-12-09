@@ -1,0 +1,24 @@
+{{- if .Values.gateway.enabled }}
+# TLSRoute с SNI-маршрутизацией на наш сервер. Шлюз работает в режиме
+# Passthrough: TLS-сессия (включая клиентский сертификат) идёт до
+# VPN-сервера целиком, шлюз видит только SNI.
+apiVersion: gateway.networking.k8s.io/v1
+kind: TLSRoute
+metadata:
+  name: {{ include "govpn.fullname" . }}
+  labels:
+    {{- include "govpn.labels" . | nindent 4 }}
+spec:
+  parentRefs:
+    - name: {{ .Values.gateway.parentRef.name }}
+      namespace: {{ .Values.gateway.parentRef.namespace }}
+      {{- with .Values.gateway.parentRef.sectionName }}
+      sectionName: {{ . }}
+      {{- end }}
+  hostnames:
+    - {{ .Values.gateway.hostname | quote }}
+  rules:
+    - backendRefs:
+        - name: {{ include "govpn.fullname" . }}
+          port: {{ .Values.service.port }}
+{{- end }}

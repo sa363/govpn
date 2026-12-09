@@ -1,0 +1,6 @@
+apiVersion: v2
+name: govpn-server
+description: "SSL VPN-сервер (Go): TUN, mTLS, IPv4/IPv6, NAT; запуск в k3s через Gateway API"
+type: application
+version: 0.1.0
+appVersion: "1.0.0"

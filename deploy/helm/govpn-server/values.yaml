@@ -1,0 +1,120 @@
+# Значения чарта govpn-server (несекретные).
+# Секреты (приватный CA) — в Secret, см. README. TLS-сертификат выпускает
+# cert-manager (ACME) и кладёт в Secret.
+
+image:
+  repository: govpn-server
+  tag: "1.0.0"
+  pullPolicy: IfNotPresent
+
+imagePullSecrets: []
+
+# Сервер использует hostNetwork (TUN + NET_ADMIN + NAT на реальном
+# интерфейсе хоста), поэтому реплика всегда одна.
+replicaCount: 1
+
+# hostNetwork: под видит интерфейсы хоста (ens18 и т.п.) и настраивает
+# iptables/NAT. Сеть кластера не используется.
+hostNetwork: true
+
+# Узел, на котором работает VPN (там же TUN и выход в интернет).
+nodeSelector: {}
+tolerations: []
+
+# Путь к TUN-устройству на хосте.
+tunDevice: /dev/net/tun
+
+# Приватный CA (клиентские сертификаты): Secret с ca.crt и ca.key.
+#   kubectl -n <ns> create secret generic govpn-pki \
+#     --from-file=ca.crt=/etc/vpn/certs/ca.crt \
+#     --from-file=ca.key=/etc/vpn/certs/ca.key
+pki:
+  existingSecret: govpn-pki
+  caCrtKey: ca.crt
+  caKeyKey: ca.key
+
+# Серверный сертификат: Secret типа kubernetes.io/tls (tls.crt/tls.key).
+# Обычно его создаёт cert-manager (см. certificate ниже).
+tls:
+  secretName: govpn-tls
+  crtKey: tls.crt
+  keyKey: tls.key
+
+# Публичный сертификат через cert-manager (ACME HTTP-01). Challenge
+# решается через общий Gateway на порту 80 (аннотации http01ParentRef),
+# а 443 занят passthrough-листенером нашего TLSRoute.
+certificate:
+  create: true
+  issuerRef:
+    name: letsencrypt-prod
+    kind: ClusterIssuer
+    group: cert-manager.io
+  http01ParentRef:
+    kind: Gateway
+    name: main-gateway
+    # namespace — namespace релиза (Gateway должен разрешать routes из него)
+
+server:
+  listenAddr: ":9444"
+  transport: "dual"
+  maxClients: 100
+  mtu: 1400
+  # Сертификат обновляет cert-manager: самопродление серверного листа
+  # выключено (иначе сервер перевыпустил бы его от приватного CA).
+  certAutoRenew: false
+  # Клиентские листы сервер продлевает сам (нужен ca.key).
+  certPush: true
+  certWatchInterval: "10m"
+  leafValidity: "24h"
+  clientLeafValidity: "720h"
+
+tlsConfig:
+  minVersion: "1.3"
+  maxVersion: "1.3"
+  # ALPN как у обычного HTTPS-клиента.
+  alpn:
+    - "h2"
+
+network:
+  subnet: "10.88.0.0/24"
+  gateway: "10.88.0.1"
+  subnet6: "fd00:88::/64"
+  gateway6: "fd00:88::1"
+  dnsServers:
+    - "1.1.1.1"
+    - "8.8.8.8"
+  nat: true
+  natInterface: "ens18"
+  firewallDeny:
+    - "10.42.0.0/16"
+    - "10.43.0.0/16"
+    - "172.16.0.0/12"
+    - "169.254.0.0/16"
+
+logging:
+  level: "info"
+  format: "text"
+
+service:
+  port: 9444
+
+# Gateway API: TLSRoute к существующему Gateway с листенером
+# protocol: TLS, tls.mode: Passthrough (SNI v1.kurtc.ru).
+# TLS не терминируется на шлюзе: mTLS и сертификат — на нашем сервере.
+gateway:
+  enabled: true
+  parentRef:
+    name: main-gateway
+    namespace: default
+    sectionName: https
+  hostname: v1.kurtc.ru
+
+resources:
+  requests:
+    cpu: 100m
+    memory: 128Mi
+  limits:
+    cpu: "1"
+    memory: 512Mi
+
+podAnnotations: {}

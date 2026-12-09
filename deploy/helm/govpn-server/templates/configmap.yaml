@@ -1,0 +1,65 @@
+apiVersion: v1
+kind: ConfigMap
+metadata:
+  name: {{ include "govpn.fullname" . }}-config
+  labels:
+    {{- include "govpn.labels" . | nindent 4 }}
+data:
+  # Конфиг целиком рендерится из values: пути к смонтированным Secret'ам,
+  # подсети и NAT. cert_auto_renew выключен — публичный сертификат
+  # обновляет cert-manager, клиентские листы сервер продлевает сам.
+  server.yaml: |
+    server:
+      listen_addr: {{ .Values.server.listenAddr | quote }}
+      transport: {{ .Values.server.transport | quote }}
+      cert_file: /etc/govpn/tls/{{ .Values.tls.crtKey }}
+      key_file: /etc/govpn/tls/{{ .Values.tls.keyKey }}
+      ca_file: /etc/govpn/pki/{{ .Values.pki.caCrtKey }}
+      ca_key_file: /etc/govpn/pki/{{ .Values.pki.caKeyKey }}
+      cert_auto_renew: {{ .Values.server.certAutoRenew }}
+      cert_push: {{ .Values.server.certPush }}
+      cert_watch_interval: {{ .Values.server.certWatchInterval | quote }}
+      leaf_validity: {{ .Values.server.leafValidity | quote }}
+      client_leaf_validity: {{ .Values.server.clientLeafValidity | quote }}
+      max_clients: {{ .Values.server.maxClients }}
+      mtu: {{ .Values.server.mtu }}
+
+    tls:
+      min_version: {{ .Values.tlsConfig.minVersion | quote }}
+      max_version: {{ .Values.tlsConfig.maxVersion | quote }}
+      client_auth: "require_and_verify"
+      alpn:
+      {{- range .Values.tlsConfig.alpn }}
+        - {{ . | quote }}
+      {{- end }}
+
+    tunnel:
+      mode: "tun"
+      mtu: {{ .Values.server.mtu }}
+
+    network:
+      subnet: {{ .Values.network.subnet | quote }}
+      gateway: {{ .Values.network.gateway | quote }}
+      {{- with .Values.network.subnet6 }}
+      subnet6: {{ . | quote }}
+      {{- end }}
+      {{- with .Values.network.gateway6 }}
+      gateway6: {{ . | quote }}
+      {{- end }}
+      dns_servers:
+      {{- range .Values.network.dnsServers }}
+        - {{ . | quote }}
+      {{- end }}
+      nat: {{ .Values.network.nat }}
+      nat_interface: {{ .Values.network.natInterface | quote }}
+      {{- with .Values.network.firewallDeny }}
+      firewall_deny:
+      {{- range . }}
+        - {{ . | quote }}
+      {{- end }}
+      {{- end }}
+
+    logging:
+      level: {{ .Values.logging.level | quote }}
+      format: {{ .Values.logging.format | quote }}
+      output: "stderr"
