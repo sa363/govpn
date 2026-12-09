@@ -32,8 +32,18 @@ certificate:
     kind: Gateway
     name: main-gateway
 
+# ВНИМАНИЕ: на этом стенде gateway.enabled=false.
+# HAProxy Unified Gateway 1.1.2 не поддерживает смешивание на одном порту
+# TLS-passthrough (наш TLSRoute) и HTTPS/Terminate (food.kurtc.ru,
+# tm.kurtc.ru): все остальные Gateway становятся NotProgrammed
+# ("All listeners are conflicting"). Поэтому 443 для v1.kurtc.ru
+# маршрутизируется в системном haproxy:
+#   use_backend govpn if { req.ssl_sni -i v1.kurtc.ru }
+#   backend govpn / server govpn1 127.0.0.1:9444
+# Сертификат при этом всё равно выпускает cert-manager (Certificate ниже,
+# HTTP-01 через main-gateway :80) и монтирует в под.
 gateway:
-  enabled: true
+  enabled: false
   parentRef:
     name: main-gateway
     namespace: default

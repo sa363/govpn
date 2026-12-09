@@ -12,9 +12,13 @@ TLS на шлюзе **не терминируется**: клиентский с
 1. **k3s** с Gateway API (CRD `gateway.networking.k8s.io`), HAProxy
    Unified Gateway (`GatewayClass haproxy`) и **cert-manager** с
    `ClusterIssuer` (по умолчанию `letsencrypt-prod`).
-2. **Gateway с passthrough-листенером** на 443. HTTPS-листенер
-   (mode `Terminate`) для того же домена не подходит — он оборвал бы mTLS.
-   Пример замены листенера `https` в существующем `main-gateway`:
+2. **Gateway с passthrough-листенером** на 443 (если HUG умеет смешивать
+   режимы). HTTPS-листенер (mode `Terminate`) для того же домена не
+   подходит — он оборвал бы mTLS. Если на 443 уже есть HTTPS-листенеры
+   других Gateway, HUG 1.1.2 их не смешает (см. «Особенности окружения
+   vdska»); тогда `gateway.enabled: false`, а маршрут по SNI настраивается
+   в системном HAProxy. Пример замены листенера `https` в существующем
+   `main-gateway`:
 
    ```bash
    kubectl -n default patch gateway main-gateway --type=json -p '[
@@ -100,10 +104,15 @@ openssl s_client -connect v1.kurtc.ru:443 -servername v1.kurtc.ru \
 
 ## Особенности окружения vdska
 
-- На узле остаётся системный HAProxy (`/etc/haproxy/haproxy.cfg`), который
-  держит `[::]:443`. IPv4-трафик на 443 забирает HUG (svclb), а IPv6 до
-  правки уходил в legacy-бэкенд (Xray → fallback yandex.ru) — клиент получал
-  чужой сертификат. Для IPv6 добавлен SNI-маршрут на VPN-сервер:
+**HUG 1.1.2 не умеет смешивать режимы на одном порту.** Если добавить в
+Gateway листенер `protocol: TLS` (`tls.mode: Passthrough`) на 443 рядом с
+HTTPS/Terminate листенерами других Gateway (food.kurtc.ru, tm.kurtc.ru),
+все остальные Gateway становятся `NotProgrammed` с сообщением
+`All listeners are conflicting`. Поэтому на этом стенде:
+
+- `gateway.enabled: false` — TLSRoute не создаётся;
+- 443 для v1.kurtc.ru маршрутизирует системный HAProxy
+  (`/etc/haproxy/haproxy.cfg`), который уже слушает `[::]:443`:
 
   ```
   # frontend tcp (перед use_backend hysteria)
@@ -116,8 +125,12 @@ openssl s_client -connect v1.kurtc.ru:443 -servername v1.kurtc.ru \
 
   После правки: `haproxy -c -f /etc/haproxy/haproxy.cfg && systemctl reload haproxy`.
   Бэкап исходного конфига — `/root/haproxy.cfg.backup`.
-- `main-gateway` переведён в режим passthrough; бэкап —
-  `/root/main-gateway.backup.yaml`.
+- Сертификат по-прежнему выпускает cert-manager (`Certificate` в чарте,
+  HTTP-01 через `main-gateway` :80) и монтирует в под.
+
+На кластере с одним Gateway на 443 (или без HTTPS-листенеров на этом порту)
+можно включить `gateway.enabled: true` и использовать TLSRoute — чарт
+поддерживает оба варианта.
 
 ## Обновление сертификата
 

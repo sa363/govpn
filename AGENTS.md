@@ -81,9 +81,10 @@ README и docs — на русском.
   перечитывание файлов по mtime и `cert_push` клиентских листов остаются.
 - k3s/Helm (`deploy/helm/govpn-server`): под с `hostNetwork` и TUN, на шлюзе
   нужен листенер `protocol: TLS`, `tls.mode: Passthrough` — `HTTPS/Terminate`
-  обрывает mTLS. Если на узле есть системный haproxy на `[::]:443`, IPv6
-  может уходить в его fallback (чужой сертификат): нужен SNI-маршрут
-  `v1.kurtc.ru → 127.0.0.1:9444`.
+  обрывает mTLS. HUG 1.1.2 **не смешивает** passthrough и HTTPS на одном
+  порту: остальные Gateway выпадают с `All listeners are conflicting`.
+  На vdska поэтому `gateway.enabled=false`, а SNI-маршрут
+  `v1.kurtc.ru → 127.0.0.1:9444` живёт в системном haproxy.
 - Ротация: сервер следит за `server.crt`/`ca.crt` (`cert_watch_interval`, по
   умолчанию 10m) и **сам продлевает** свои и клиентские листы по `NotAfter`
   (за треть срока), для чего нужен `ca.key`; `cert_push` (включён по
