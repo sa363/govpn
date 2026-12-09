@@ -79,6 +79,11 @@ type ClientConfig struct {
 	LocalAddr  string `yaml:"local_addr,omitempty"`
 	RemoteAddr string `yaml:"remote_addr,omitempty"`
 	MTU        int    `yaml:"mtu,omitempty"`
+	// IPFamily — семейство адресов для подключения к серверу:
+	// "auto" (по умолчанию), "ipv4" или "ipv6". Нужно, когда один из
+	// путей сломан или перехвачен: клиент не будет молча уходить на него,
+	// а покажет понятную ошибку.
+	IPFamily string `yaml:"ip_family,omitempty"`
 }
 
 // TLSConfig holds TLS/mTLS settings.

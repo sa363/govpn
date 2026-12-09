@@ -79,6 +79,9 @@ README и docs — на русском.
   mTLS при этом не меняется. Для ACME-сертификата на сервере
   `cert_auto_renew: false` (иначе сервер перевыпустит лист от приватного CA);
   перечитывание файлов по mtime и `cert_push` клиентских листов остаются.
+  `client.ip_family` (`auto`/`ipv4`/`ipv6`) фиксирует семейство для
+  подключения: ошибка `x509 ... verification failure` без handshake в логе
+  сервера означает, что клиент ушёл на перехваченный путь (обычно IPv4).
 - k3s/Helm (`deploy/helm/govpn-server`): под с `hostNetwork` и TUN, на шлюзе
   нужен листенер `protocol: TLS`, `tls.mode: Passthrough` — `HTTPS/Terminate`
   обрывает mTLS. HUG 1.1.2 **не смешивает** passthrough и HTTPS на одном

@@ -2,7 +2,9 @@ package client
 
 import (
 	"crypto/tls"
+	"net"
 	"reflect"
+	"strings"
 	"testing"
 
 	"vpn/internal/config"
@@ -268,5 +270,61 @@ func TestOptionsFingerprint(t *testing.T) {
 	cfg.TLS = &config.TLSConfig{Fingerprint: "netscape"}
 	if _, err := OptionsFromConfig(cfg); err == nil {
 		t.Fatal("expected error for unknown fingerprint")
+	}
+}
+
+// TestOptionsIPFamily: по умолчанию auto, допустимые значения читаются,
+// неизвестное — ошибка.
+func TestOptionsIPFamily(t *testing.T) {
+	opts, err := OptionsFromConfig(minimalClientConfig())
+	if err != nil {
+		t.Fatalf("OptionsFromConfig: %v", err)
+	}
+	if opts.IPFamily != "auto" {
+		t.Fatalf("ip_family = %q, want auto", opts.IPFamily)
+	}
+
+	cfg := minimalClientConfig()
+	cfg.Client.IPFamily = "IPv6"
+	opts, err = OptionsFromConfig(cfg)
+	if err != nil {
+		t.Fatalf("OptionsFromConfig: %v", err)
+	}
+	if opts.IPFamily != "ipv6" {
+		t.Fatalf("ip_family = %q, want ipv6", opts.IPFamily)
+	}
+
+	cfg.Client.IPFamily = "ipx"
+	if _, err := OptionsFromConfig(cfg); err == nil {
+		t.Fatal("expected error for unknown ip_family")
+	}
+}
+
+// TestDialAddrForFamily: auto не меняет адрес; для литералов проверяется
+// семейство; hostname разрешается в адрес нужного семейства.
+func TestDialAddrForFamily(t *testing.T) {
+	if got, err := dialAddrForFamily("[::1]:443", "auto"); err != nil || got != "[::1]:443" {
+		t.Fatalf("auto = %q, %v", got, err)
+	}
+	if got, err := dialAddrForFamily("[::1]:443", "ipv6"); err != nil || got != "[::1]:443" {
+		t.Fatalf("ipv6 literal = %q, %v", got, err)
+	}
+	if _, err := dialAddrForFamily("[::1]:443", "ipv4"); err == nil {
+		t.Fatal("expected error: IPv6 literal with ip_family ipv4")
+	}
+	if got, err := dialAddrForFamily("127.0.0.1:443", "ipv4"); err != nil || got != "127.0.0.1:443" {
+		t.Fatalf("ipv4 literal = %q, %v", got, err)
+	}
+	if _, err := dialAddrForFamily("127.0.0.1:443", "ipv6"); err == nil {
+		t.Fatal("expected error: IPv4 literal with ip_family ipv6")
+	}
+
+	// localhost имеет оба семейства — выбирается нужное.
+	got, err := dialAddrForFamily("localhost:443", "ipv4")
+	if err != nil {
+		t.Fatalf("localhost ipv4: %v", err)
+	}
+	if ip := net.ParseIP(strings.Split(got, ":")[0]); ip == nil || ip.To4() == nil {
+		t.Fatalf("localhost ipv4 resolved to %q", got)
 	}
 }

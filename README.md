@@ -161,6 +161,7 @@ DLL драйвера (amd64/x86/arm64) распространяются в оф�
 | `client` | `server_addr` | адрес сервера (`host:port`) |
 | `client` | `transport` | режим клиента: `tcp`, `quic` или `auto` (по умолчанию `auto`) |
 | `client` | `local_addr` / `remote_addr` | адрес TUN клиента / шлюз |
+| `client` | `ip_family` | семейство адресов для подключения: `auto` (по умолчанию), `ipv4` или `ipv6` — фиксирует рабочее, если второй путь сломан/перехвачен |
 | `tls` | `min_version` / `max_version` | диапазон версий TLS |
 | `tls` | `client_auth` | режим проверки клиентских сертификатов (`require_and_verify`) |
 | `tls` | `alpn` | протоколы ALPN: по умолчанию `["h2"]` (снаружи — обычный HTTP/2), `[]` — отключить |

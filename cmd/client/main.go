@@ -111,7 +111,8 @@ func runClient(ctx context.Context, cfg *config.Config, log *slog.Logger, ipcEna
 		"local", opts.LocalAddr,
 		"remote", opts.RemoteAddr,
 		"alpn", opts.ALPN,
-		"fingerprint", opts.Fingerprint)
+		"fingerprint", opts.Fingerprint,
+		"ip_family", opts.IPFamily)
 
 	// IPC-сервер запускается до Run: tray успевает запросить статус
 	// сразу после старта демона. Закрывается при ctx.Done.

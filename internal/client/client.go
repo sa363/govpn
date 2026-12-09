@@ -80,6 +80,9 @@ type Options struct {
 	// ServerCA — способ проверки серверного сертификата: "" — pinned по
 	// ca_file, "system" — системные корни, иначе путь к PEM.
 	ServerCA string
+	// IPFamily — "auto" (по умолчанию), "ipv4" или "ipv6": какое семейство
+	// адресов использовать для подключения к серверу.
+	IPFamily string
 	// TUNFactory — опциональная фабрика TUN-устройства. Если задана,
 	// используется вместо создания реального TUN-интерфейса
 	// (полезно для тестов и эмуляции).
@@ -227,6 +230,9 @@ func New(tlsConfig *tls.Config, opts Options, log *slog.Logger) (*Client, error)
 			return nil, err
 		}
 	}
+	if opts.IPFamily != "" && !validIPFamily(opts.IPFamily) {
+		return nil, fmt.Errorf("client: unknown ip_family %q (want auto, ipv4 or ipv6)", opts.IPFamily)
+	}
 	if log == nil {
 		log = slog.Default()
 	}
@@ -335,6 +341,14 @@ func OptionsFromConfig(cfg *config.Config) (Options, error) {
 	}
 	opts.DialTimeout = 10 * time.Second
 
+	opts.IPFamily = strings.ToLower(strings.TrimSpace(cfg.Client.IPFamily))
+	if opts.IPFamily == "" {
+		opts.IPFamily = "auto"
+	}
+	if !validIPFamily(opts.IPFamily) {
+		return opts, fmt.Errorf("client: unknown ip_family %q (want auto, ipv4 or ipv6)", cfg.Client.IPFamily)
+	}
+
 	// Маскировка TLS: ALPN (по умолчанию h2) и отпечаток ClientHello.
 	opts.ALPN = cfg.ALPNProtos()
 	opts.ServerCA = strings.TrimSpace(cfg.ServerCA())
@@ -358,6 +372,49 @@ func validTransport(t string) bool {
 		return true
 	}
 	return false
+}
+
+// validIPFamily проверяет допустимое значение client.ip_family.
+func validIPFamily(f string) bool {
+	switch f {
+	case "auto", "ipv4", "ipv6":
+		return true
+	}
+	return false
+}
+
+// dialAddrForFamily возвращает адрес для подключения с учётом ip_family:
+// "auto" — без изменений (DNS + Happy Eyeballs), иначе хост разрешается и
+// берётся адрес нужного семейства. TLS ServerName при этом остаётся
+// исходным (домен из server_addr), поэтому проверка сертификата не ломается.
+func dialAddrForFamily(addr, family string) (string, error) {
+	if family == "" || family == "auto" {
+		return addr, nil
+	}
+
+	host, port, err := net.SplitHostPort(addr)
+	if err != nil {
+		return "", fmt.Errorf("client: parse server address %q: %w", addr, err)
+	}
+	wantV6 := family == "ipv6"
+
+	if ip := net.ParseIP(host); ip != nil {
+		if (ip.To4() == nil) != wantV6 {
+			return "", fmt.Errorf("client: server address %s does not match ip_family %s", addr, family)
+		}
+		return addr, nil
+	}
+
+	ips, err := net.LookupIP(host)
+	if err != nil {
+		return "", fmt.Errorf("client: resolve %s: %w", host, err)
+	}
+	for _, ip := range ips {
+		if (ip.To4() == nil) == wantV6 {
+			return net.JoinHostPort(ip.String(), port), nil
+		}
+	}
+	return "", fmt.Errorf("client: no %s addresses for %s", family, host)
 }
 
 // Run запускает клиент и блокируется до остановки контекста.
@@ -687,16 +744,28 @@ func (c *Client) dial(ctx context.Context) (net.Conn, string, error) {
 	// включённом отпечатке режим auto сразу идёт по TCP.
 	useFingerprint := c.opts.Fingerprint != ""
 
+	// ip_family: явно выбранное семейство адресов. Нужно, когда один из
+	// путей сломан/перехвачен (например, IPv4 до сервера не проходит):
+	// клиент не будет молча уходить на него с непонятной ошибкой.
+	dialAddr := c.opts.ServerAddr
+	if c.opts.IPFamily != "" && c.opts.IPFamily != "auto" {
+		var derr error
+		dialAddr, derr = dialAddrForFamily(c.opts.ServerAddr, c.opts.IPFamily)
+		if derr != nil {
+			return nil, "", derr
+		}
+	}
+
 	dialTCP := func() (net.Conn, error) {
 		if useFingerprint {
-			return transport.DialTCPFingerprint(c.opts.ServerAddr, tlsConfig, timeout, c.opts.Fingerprint)
+			return transport.DialTCPFingerprint(dialAddr, tlsConfig, timeout, c.opts.Fingerprint)
 		}
-		return transport.DialTCP(c.opts.ServerAddr, tlsConfig, timeout)
+		return transport.DialTCP(dialAddr, tlsConfig, timeout)
 	}
 
 	switch c.opts.Transport {
 	case "quic":
-		conn, err := transport.DialQUIC(ctx, c.opts.ServerAddr, tlsConfig, timeout)
+		conn, err := transport.DialQUIC(ctx, dialAddr, tlsConfig, timeout)
 		if err != nil {
 			return nil, "", fmt.Errorf("quic dial %s: %w", c.opts.ServerAddr, err)
 		}
@@ -719,7 +788,7 @@ func (c *Client) dial(ctx context.Context) (net.Conn, string, error) {
 			}
 			return conn, "tcp", nil
 		}
-		conn, err := transport.DialQUIC(ctx, c.opts.ServerAddr, tlsConfig, timeout)
+		conn, err := transport.DialQUIC(ctx, dialAddr, tlsConfig, timeout)
 		if err == nil {
 			return conn, "quic", nil
 		}
