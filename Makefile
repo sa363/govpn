@@ -92,8 +92,9 @@ wintun-dll:
 	@echo "OK: $(BIN_DIR)/wintun.dll (amd64)"
 
 ## MSI-установщик Windows-клиента (служба govpn-client + tray).
-## Запускать на Windows-хосте: нужны PowerShell, WiX 5
-## (dotnet tool install --global wix) и wintun.dll (скачивается сам).
+## Запускать на Windows-хосте: нужны PowerShell, WiX 5 с расширением Util
+## (dotnet tool install --global wix; wix extension add -g WixToolset.Util.wixext)
+## и wintun.dll (скачивается сам).
 ## См. deploy/windows/README.md.
 installer-windows:
 	powershell -NoProfile -ExecutionPolicy Bypass -File deploy/windows/build-installer.ps1 -Version $(VERSION)

@@ -34,7 +34,9 @@ README и docs — на русском.
   (см. `internal/winsvc`).
 - MSI-установщик клиента: `make installer-windows VERSION=x.y.z`
   (`deploy/windows/build-installer.ps1`, WiX 5: `dotnet tool install
-  --global wix`). В MSI попадают только образцы конфига и сертификатов;
+  --global wix` и отдельно расширение `wix extension add -g
+  WixToolset.Util.wixext` — на runner'е его нет, workflow ставит сам). В MSI
+  попадают только образцы конфига и сертификатов;
   служба ставится с автозапуском, tray — в общий автозапуск.
 - Релиз — `.github/workflows/release.yml`: пуш тега `vX.Y.Z` (строго три
   числовых компонента — так требует MSI) → тесты → GitHub Release с архивами,

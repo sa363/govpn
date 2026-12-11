@@ -167,7 +167,10 @@ jobs:
       - name: Tests (race)
         run: go test ./... -count=1 -race
       - name: Install WiX
-        run: dotnet tool install --global wix --version 5.0.2
+        # Расширение Util (util:ServiceConfig) ставится отдельно от самого WiX.
+        run: |
+          dotnet tool install --global wix --version 5.0.2
+          wix extension add -g WixToolset.Util.wixext/5.0.2
       - name: Build MSI
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null

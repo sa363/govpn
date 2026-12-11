@@ -125,6 +125,7 @@ ping -I vpn0 10.0.0.2
 
 ```powershell
 dotnet tool install --global wix --version 5.0.2   # один раз
+wix extension add -g WixToolset.Util.wixext/5.0.2   # один раз: расширение для службы
 make installer-windows VERSION=1.0.0               # -> bin\govpn-client-setup-1.0.0-x64.msi
 ```
 

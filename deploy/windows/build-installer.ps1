@@ -52,7 +52,9 @@ param(
 
 $ErrorActionPreference = 'Stop'
 
-# WiX 5 ставится один раз: dotnet tool install --global wix
+# WiX 5 и его расширение Util ставятся один раз:
+#   dotnet tool install --global wix --version 5.0.2
+#   wix extension add -g WixToolset.Util.wixext/5.0.2
 $WixVersion = '5.0.2'
 $WintunVersion = '0.14.1'
 $WintunUrl = "https://www.wintun.net/builds/wintun-$WintunVersion.zip"
@@ -169,12 +171,21 @@ try {
     if (-not $wix) {
         throw "wix не найден в PATH. Установите WiX ${WixVersion}: dotnet tool install --global wix --version $WixVersion"
     }
+    # Расширение ставится отдельно от самого WiX: без него wix build падает
+    # с WIX0144 — на чистой машине ровно этот случай.
+    $extensions = (& wix extension list -g 2>$null) -join "`n"
+    if ($LASTEXITCODE -ne 0 -or $extensions -notmatch 'WixToolset\.Util\.wixext') {
+        throw "Расширение WiX не установлено. Выполните один раз: wix extension add -g WixToolset.Util.wixext/$WixVersion"
+    }
 
     Write-Step 'Сборка MSI (WiX)'
+    # -pdbtype none: отладочный .wixpdb рядом с MSI не нужен — иначе он
+    # попадает в состав релиза вместе с установщиком.
     & wix build -arch x64 -ext WixToolset.Util.wixext `
         -d "Version=$Version" `
         -d "BinDir=$BinDir" `
         -d "SamplesDir=$SamplesDir" `
+        -pdbtype none `
         -out $OutputPath `
         (Join-Path $PSScriptRoot 'product.wxs')
     if ($LASTEXITCODE -ne 0) { throw "wix build failed (exit $LASTEXITCODE)" }

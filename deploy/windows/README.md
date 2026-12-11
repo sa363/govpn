@@ -17,11 +17,12 @@ C:\ProgramData\govpn\
 
 ## Сборка установщика
 
-Требования: Go, PowerShell, WiX 5 и `wintun.dll` в `bin\`
-(скачивается скриптом, если отсутствует).
+Требования: Go, PowerShell, WiX 5 с расширением Util (оно ставится отдельно
+от самого WiX) и `wintun.dll` в `bin\` (скачивается скриптом, если отсутствует).
 
 ```powershell
 dotnet tool install --global wix --version 5.0.2   # один раз
+wix extension add -g WixToolset.Util.wixext/5.0.2   # один раз: расширение Util для службы
 make installer-windows VERSION=1.0.0
 # или напрямую:
 pwsh -File deploy/windows/build-installer.ps1 -Version 1.0.0
