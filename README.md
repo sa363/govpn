@@ -99,7 +99,8 @@ sudo go run ./cmd/client
 ```
 
 Клиент создаёт TUN-интерфейс `tun0` с адресом `10.0.0.2` и подключается
-к серверу по `server_addr` из конфига.
+к серверу по `server_addr` из конфига (или к первому доступному из списка
+`server_addrs`).
 
 ### 4. Проверить связность
 
@@ -116,32 +117,55 @@ ping -I vpn0 10.0.0.2
 **Wintun** вместо `/dev/net/tun`; адрес/MTU/маршруты настраиваются через
 `netsh`/`route`.
 
+### Установщик и служба (рекомендуется)
+
+Клиент ставится MSI и работает как служба `govpn-client` (LocalSystem,
+автозапуск). Соединение служба **не поднимает**: оно устанавливается только
+командой **Connect** из tray.
+
+```powershell
+dotnet tool install --global wix --version 5.0.2   # один раз
+make installer-windows VERSION=1.0.0               # -> bin\govpn-client-setup-1.0.0-x64.msi
+```
+
+Установщик кладёт в `C:\ProgramData\govpn` **образцы** конфига и
+сертификатов (`client-sample.yaml`, `certs\*-sample.*`) — настоящие ключи в
+MSI не встраиваются. После установки: скопировать образец в `client.yaml`,
+заменить сертификаты настоящими и нажать Connect в tray. Служба читает
+конфиг при первой команде подключения, поэтому перезапуск не нужен.
+Подробности: `deploy/windows/README.md`.
+
+### Портативный режим
+
 ```bash
 # Кросс-сборка с Linux (без CGO):
 make build-client-windows            # -> bin/vpn-client.exe
+make build-tray-windows              # -> bin/vpn-tray.exe
 make wintun-dll                      # официальный wintun.dll (0.14.1) -> bin/
 ```
 
-Доставка на Windows-машину: `vpn-client.exe` + `wintun.dll` (рядом с exe),
-`configs/client.yaml`, `ca.crt`, `client.crt`, `client.key`.
-
-Запуск — **только от имени Администратора** (создание Wintun-адаптера и
-`netsh` требуют повышенных прав):
+Доставка на Windows-машину: `vpn-client.exe`, `vpn-tray.exe` и `wintun.dll`
+(рядом друг с другом), `configs/client.yaml`, `ca.crt`, `client.crt`,
+`client.key`. Запуск tray — **только от имени Администратора** (создание
+Wintun-адаптера и `netsh` требуют повышенных прав): он сам запустит
+`vpn-client.exe -ipc` рядом с собой.
 
 ```bat
 set VPN_CONFIG=configs\client.yaml
-vpn-client.exe
+vpn-tray.exe
 ```
 
 Что делает клиент на Windows:
-- создаёт Wintun-адаптер с именем из `tunnel.device_name` (по умолчанию `tun0`; при повторном запуске переиспользует существующий);
+- создаёт Wintun-адаптер с именем `vpn` (имя фиксировано; при повторном запуске переиспользует существующий);
 - назначает адрес `client.local_addr`, MTU и метрику интерфейса (5) — туннельные маршруты получают приоритет над маршрутом по умолчанию;
 - добавляет маршруты из `network.routes` (или default-маршрут для full-tunnel) через `route add`/`route change`;
 - выполняет хук `network.post_up` через `cmd.exe` (`%COMSPEC%`);
-- при завершении удаляет адаптер — адрес и маршруты очищаются автоматически.
+- в режиме службы ничего из этого не делает, пока не нажата Connect; при завершении удаляет адаптер — адрес и маршруты очищаются автоматически.
 
-Остановка — Ctrl+C (SIGINT). Ротация сертификатов (`cert_push`) работает так же,
-как на Linux. Подробности и устранение неполадок: `docs/INSTALL.md`, раздел 12.6.
+Остановка: в режиме службы — `sc stop govpn-client` (только администратор),
+в портативном — **Exit** в tray или Ctrl+C. Ротация сертификатов
+(`cert_push`) работает так же, как на Linux. Подробности и устранение
+неполадок: `docs/INSTALL.md`, раздел 12.6.
 
 Примечание по лицензии: Go-модуль `golang.zx2c4.com/wintun` — **MIT**; подписанные
 DLL драйвера (amd64/x86/arm64) распространяются в официальном архиве `wintun-0.14.1.zip`.
@@ -159,6 +183,7 @@ DLL драйвера (amd64/x86/arm64) распространяются в оф�
 | `server` | `client_cert_dir` | каталог с сертификатами доверенных клиентов |
 | `server` | `max_clients` | максимальное число одновременных клиентов |
 | `client` | `server_addr` | адрес сервера (`host:port`) |
+| `client` | `server_addrs` | дополнительные адреса сервера в порядке перебора (список `host:port`): клиент пробует `server_addr`, затем их, и подключается к первому доступному |
 | `client` | `transport` | режим клиента: `tcp`, `quic` или `auto` (по умолчанию `auto`) |
 | `client` | `local_addr` / `remote_addr` | адрес TUN клиента / шлюз |
 | `client` | `ip_family` | семейство адресов для подключения: `auto` (по умолчанию), `ipv4` или `ipv6` — фиксирует рабочее, если второй путь сломан/перехвачен |
@@ -166,6 +191,7 @@ DLL драйвера (amd64/x86/arm64) распространяются в оф�
 | `tls` | `client_auth` | режим проверки клиентских сертификатов (`require_and_verify`) |
 | `tls` | `alpn` | протоколы ALPN: по умолчанию `["h2"]` (снаружи — обычный HTTP/2), `[]` — отключить |
 | `tls` | `fingerprint` | отпечаток ClientHello (uTLS) для TCP: `chrome`, `firefox`, `safari`, `random`; пусто — стандартный Go |
+| `tls` | `server_name` | имя для проверки серверного сертификата; пусто — hostname адреса, с которым устанавливается соединение (резервные серверы могут быть под разными именами) |
 | `tls` | `server_ca` | проверка серверного сертификата: пусто — pinned по `ca_file`, `system` — системные корни (публичный сертификат), путь — PEM с корнями |
 | `tunnel` | `device_name` | имя TUN-интерфейса (`vpn0` / `tun0`) |
 | `tunnel` | `mtu` | MTU туннеля (по умолчанию 1400) |
@@ -175,7 +201,7 @@ DLL драйвера (amd64/x86/arm64) распространяются в оф�
 | `network` | `nat` | включить NAT (IPv4) и NAT66 (IPv6, если задан `subnet6`) для выхода в интернет (сервер) |
 | `network` | `nat_interface` | интерфейс выхода в интернет (пусто = автоопределение по маршруту по умолчанию) |
 | `network` | `firewall_deny` | сети CIDR, доступ к которым запрещён VPN-клиентам (FORWARD DROP до разрешающих правил; IPv4- и IPv6-записи применяются к своим подсетям) |
-| `network` | `routes` | маршруты клиента: `"10.20.0.0/16"` или `{destination, gateway}`; пусто = нет маршрутов, не задано = default route (заменяет существующий). Адрес `server_addr` всегда исключается из туннеля хост-маршрутом `/32` (IPv4) или `/128` (IPv6) через физический интерфейс (иначе full-tunnel «съедает» соединение с сервером) |
+| `network` | `routes` | маршруты клиента: `"10.20.0.0/16"` или `{destination, gateway}`; пусто = нет маршрутов, не задано = default route (заменяет существующий). Адреса всех серверов (`server_addr` и `server_addrs`) всегда исключаются из туннеля хост-маршрутами `/32` (IPv4) или `/128` (IPv6) через физический интерфейс (иначе full-tunnel «съедает» соединение с сервером) |
 | `network` | `block_ipv6` | маршрут `::/0` через туннель: при выданном IPv6-адресе — IPv6 через VPN (NAT66), иначе — защита от утечки. По умолчанию `true` при полном туннеле; явное значение применяется при любых маршрутах |
 | `logging` | `level` / `format` / `output` | настройки журналирования |
 
@@ -226,6 +252,17 @@ server:
 client:
   server_addr: "vpn.example.com:443"
   transport: "auto"
+```
+
+Несколько серверов (перебор строго по порядку, резервные — с собственными
+именами в сертификатах):
+
+```yaml
+client:
+  server_addr: "vpn1.example.com:443"
+  server_addrs:
+    - "vpn2.example.com:443"
+    - "203.0.113.10:443"    # IP: сертификат должен содержать IP-SAN
 ```
 
 ### Маскировка трафика (ALPN, отпечаток ClientHello, паддинг)
@@ -362,7 +399,8 @@ Docker E2E поднимает два контейнера (`vpn-server`, `vpn-cl
 
 Образ собирается из корня репозитория (`make docker-build`) и запускается с
 `--network host`, `/dev/net/tun` и `NET_ADMIN`; конфиг и PKI монтируются из
-`/etc/vpn`. Подробности, compose-пример и настройка sysctl —
+`/etc/vpn`. Готовые образы релизов — `ghcr.io/sa363/govpn-server:<версия>`
+(раздел «Релизы»). Подробности, compose-пример и настройка sysctl —
 `deploy/docker/README.md`.
 
 ### Запуск в k3s (Helm)
@@ -379,6 +417,28 @@ helm upgrade --install govpn deploy/helm/govpn-server -n default \
 
 Подробности (passthrough-листенер, Secret приватного CA, sysctl,
 импорт образа в containerd, проверка) — `deploy/helm/govpn-server/README.md`.
+
+## Релизы
+
+Релиз собирает workflow `.github/workflows/release.yml` — по пушу тега
+`vX.Y.Z` (например, `v1.2.3`): тесты, сборка всех платформ, публикация
+GitHub Release и образа сервера в GHCR (`ghcr.io/sa363/govpn-server:<версия>`
+и `:latest`, amd64 и arm64). Формат тега строгий — три числа: MSI не принимает
+ни суффиксов, ни сокращений.
+
+| Файл | Что внутри |
+|---|---|
+| `govpn-client-setup-<версия>-x64.msi` | установщик Windows: служба `govpn-client`, tray, `wintun.dll` |
+| `govpn-client_<версия>_windows_amd64.zip` | портативный клиент: `vpn-client.exe`, `vpn-tray.exe`, `wintun.dll`, `configs/client.yaml.example` |
+| `govpn-server_<версия>_linux_{amd64,arm64}.tar.gz` | `vpn-server`, PKI-утилиты (`genca`, `genserver`, `genclient`, `revoke`), `configs/server.yaml.example`, `vpn-server.service` |
+| `govpn-client_<версия>_linux_{amd64,arm64}.tar.gz` | `vpn-client`, `configs/client.yaml.example`, `vpn-client.service` |
+| `govpn-client_<версия>_linux_mipsle.tar.gz` | `vpn-client-mipsle` — Keenetic KN-3010 |
+| `govpn-client_<версия>_linux_mips.tar.gz`, `vpn-client_<версия>-1_mips_24kc.ipk` | OpenWrt ath79 (TP-Link TL-MR3020) |
+| `SHA256SUMS` | контрольные суммы всех файлов: `sha256sum -c SHA256SUMS` |
+
+Ручной запуск (Actions → **Release** → **Run workflow**) на ветке собирает
+те же файлы, но оставляет их артефактами запуска — так пайплайн проверяют
+без тега. Запуск на теге пересобирает файлы существующего релиза.
 
 ## Документация
 

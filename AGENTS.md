@@ -28,12 +28,24 @@ README и docs — на русском.
   `vpn-client.exe` и `vpn-tray.exe`.
 - Кросс-сборки под роутеры: `make build-client-mipsle` (Keenetic KN-3010),
   `make build-client-mips` (OpenWrt TL-MR3020); упаковка — `deploy/{keenetic,openwrt}/`.
-- Windows-клиенту рядом нужен `wintun.dll` (`make wintun-dll`, curl+unzip); tray
-  ищет `vpn-client.exe` рядом с собой и сам запускает его с `-ipc`.
+- Windows-клиенту рядом нужен `wintun.dll` (`make wintun-dll`, curl+unzip);
+  портативный tray ищет `vpn-client.exe` рядом с собой и сам запускает его
+  с `-ipc`, а если установлена служба `govpn-client` — ничего не запускает
+  (см. `internal/winsvc`).
+- MSI-установщик клиента: `make installer-windows VERSION=x.y.z`
+  (`deploy/windows/build-installer.ps1`, WiX 5: `dotnet tool install
+  --global wix`). В MSI попадают только образцы конфига и сертификатов;
+  служба ставится с автозапуском, tray — в общий автозапуск.
+- Релиз — `.github/workflows/release.yml`: пуш тега `vX.Y.Z` (строго три
+  числовых компонента — так требует MSI) → тесты → GitHub Release с архивами,
+  MSI, `.ipk` и `SHA256SUMS`, плюс образ `ghcr.io/<владелец>/govpn-server`.
+  Ручной запуск на ветке собирает те же файлы артефактами запуска и ничего
+  не публикует. Версия `.ipk` передаётся через `PKG_VERSION`.
 - `go.mod` требует Go 1.26 (в README «1.25+» — устарело); CI использует 1.26.
 - Ручной запуск: `sudo VPN_CONFIG=configs/server.yaml go run ./cmd/server`
   (Linux, root) и `VPN_CONFIG=configs/client.yaml go run ./cmd/client`;
-  Windows-клиент — только от Администратора.
+  портативный Windows-клиент — от Администратора (Wintun), служба
+  `govpn-client` работает от LocalSystem.
 
 ## Структура
 
@@ -41,10 +53,11 @@ README и docs — на русском.
 - `internal/`: `config` (YAML), `protocol` (кадры/LZ4/фрагментация),
   `transport` (TCP/QUIC), `tls` (mTLS, CRL, `CertStore`), `auth` (сертификаты,
   пул IP), `server`/`client` (туннельные циклы), `router`, `tunnel` (TUN, NAT,
-  firewall), `ipc` (JSON-lines для tray).
-- `pkg/`: `crypto` (PKI), `logger` (slog). `scripts/`: `genca`, `genserver`,
-  `genclient`, `revoke`.
+  firewall), `ipc` (JSON-lines для tray), `winsvc` (служба Windows).
+- `pkg/`: `crypto` (PKI), `logger` (slog, файл с ротацией). `scripts/`:
+  `genca`, `genserver`, `genclient`, `revoke`.
 - `configs/*.example` — единственные конфиги в git; реальные `*.yaml` в gitignore.
+- `deploy/windows/` — MSI-установщик (WiX), образец конфига и README службы.
 - `deploy/` — systemd, Docker-образ и Helm-чарт сервера (`deploy/helm`),
   HAProxy L4-проброс, пакеты/init для OpenWrt и Keenetic; `e2e/` — Linux
   Docker; `docs/plans/` — планы крупных работ (Keenetic и т.п.).
@@ -68,8 +81,16 @@ README и docs — на русском.
 - IPv6 в туннеле включается только на сервере: `network.subnet6` +
   `network.gateway6` (задаются вместе). Адрес приходит клиенту в том же
   `MsgAssignIP` (`ip6`/`mask6`, omitempty — обратная совместимость), NAT66 —
-  `ip6tables`. Адрес сервера исключается из туннеля `/128`, иначе маршрут
-  `::/0` в туннель рвёт соединение при IPv6-транспорте.
+  `ip6tables`. Адреса серверов исключаются из туннеля `/128` (и `/32`),
+  иначе маршрут `::/0` в туннель рвёт соединение при IPv6-транспорте.
+- Несколько серверов: `client.server_addrs` перебираются **строго по
+  порядку** после `server_addr` (в каждом цикле переподключения), первый
+  доступный — рабочий. Имя сертификата берётся из адреса, с которым
+  соединяемся, или из `tls.server_name`. Из туннеля исключаются host-маршруты
+  **всех** адресов: если исключить только основной, переключение на резервный
+  в full-tunnel уведёт его трафик в туннель (route loop). Старый бинарь
+  `server_addrs` молча игнорирует (конфиг без `KnownFields`) — это не «не
+  работает новая фича», а старый клиент.
 - Маскировка TLS включена по умолчанию: ALPN `["h2"]` (отключается явным
   `tls.alpn: []`), паддинг keep-alive 64 байта и джиттер интервала ±20%.
   `tls.fingerprint` (uTLS: chrome/firefox/safari/random) — только TCP:
@@ -83,6 +104,27 @@ README и docs — на русском.
   `client.ip_family` (`auto`/`ipv4`/`ipv6`) фиксирует семейство для
   подключения: ошибка `x509 ... verification failure` без handshake в логе
   сервера означает, что клиент ушёл на перехваченный путь (обычно IPv4).
+- Windows-служба (`vpn-client service`, `internal/winsvc`) стартует **в
+  паузе**: соединения нет, Wintun-адаптера нет, маршруты не меняются. TUN
+  создаётся лениво при первом `connect` из tray — иначе настройка адаптера
+  (с default-маршрутом) увела бы весь трафик машины в пустой туннель.
+  `client.Lazy` читает конфиг при первом connect (установщик кладёт только
+  образцы): замена `client.yaml` у подключённого клиента применяется после
+  перезапуска службы.
+- Канал службы (`ipc.ListenService`, `ServiceSDDL`) открыт интерактивным
+  пользователям: под LocalSystem ACL текущего пользователя ограничивал бы
+  его SYSTEM и администраторами. Команда `shutdown` в этом режиме
+  отклоняется — службу останавливает только `sc stop govpn-client`.
+- Перед установкой MSI завершите портативный `vpn-client.exe`: имя канала
+  `\\.\pipe\vpn-client` одно, и служба не стартует, пока оно занято.
+- `C:\ProgramData\govpn` доступен на запись только SYSTEM и администраторам:
+  `network.post_up` из конфига служба выполняет от SYSTEM.
+- MSI (`deploy/windows`): `MajorUpgrade Schedule="afterInstallInitialize"`
+  (иначе удаление старой версии сносит уже созданную службу) и
+  `Condition="NOT UPGRADINGPRODUCTCODE"` на компонентах данных (иначе
+  обновление удалит `client.yaml`, сертификаты и логи). Восстановление
+  службы — `util:ServiceConfig`: встроенный `ServiceConfigFailureActions`
+  WiX сам помечает как ненадёжный.
 - k3s/Helm (`deploy/helm/govpn-server`): под с `hostNetwork` и TUN, на шлюзе
   нужен листенер `protocol: TLS`, `tls.mode: Passthrough` — `HTTPS/Terminate`
   обрывает mTLS. HUG 1.1.2 **не смешивает** passthrough и HTTPS на одном
@@ -108,8 +150,17 @@ README и docs — на русском.
 - `internal/integration/` — реальный mTLS + `mockTUN` в памяти, без root и Docker:
   обмен пакетами TCP/QUIC (`dual`↔`auto`), fallback на TCP, отказ чужому CA,
   ротация (`rotation_test.go`) и самопродление по сроку (`renew_test.go`).
+- Жизненный цикл клиента: `internal/client/lazy_tun_test.go` (старт в паузе,
+  ленивый TUN, пауза во время создания адаптера) и `lazy_test.go` (конфиг
+  при первом connect); служба — `internal/winsvc` (StartPending→Running,
+  Stop, коды ошибок) и `cmd/client` (обработчик IPC, канал целиком).
 - `make e2e` (`bash e2e/run-e2e-docker.sh`) — Linux + Docker с `/dev/net/tun` и
   `NET_ADMIN`; монтирует `certs/` и сам сертификаты не генерирует. На Windows не запускается.
+- На Windows-хосте `go test ./...` выполняет и windows-файлы; часть
+  интеграционных тестов может не забиндить случайный UDP-порт, если он
+  попал в зарезервированный Hyper-V/WSL диапазон
+  (`netsh interface ipv4 show excludedportrange protocol=udp`) — это среда,
+  а не баг: перезапустите тест.
 
 ## Стиль, VCS, безопасность
 

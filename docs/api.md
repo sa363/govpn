@@ -13,7 +13,9 @@
 - [Пакет `internal/server`](#пакет-internalserver)
 - [Пакет `internal/client`](#пакет-internalclient)
 - [Пакет `internal/ipc`](#пакет-internalipc)
+- [Пакет `internal/winsvc`](#пакет-internalwinsvc)
 - [Пакет `internal/config`](#пакет-internalconfig)
+- [Пакет `pkg/logger`](#пакет-pkglogger)
 
 ## Пакет `internal/tunnel`
 
@@ -58,10 +60,16 @@ source=static` пересоздаёт конфигурацию IPv4 интерф
 адреса через netlink маршруты не затрагивает, `ReapplyRoutes` — no-op.
 
 `RemoveRoutes` снимает маршруты туннельной конфигурации (туннельные
-маршруты, блокировку IPv6, host-маршрут к серверу) при паузе по команде
-tray «disconnect»: после разрыва соединения маршруты через туннель иначе
-блокировали бы сеть. Идемпотентна — отсутствующие маршруты не считаются
-ошибкой. При возобновлении маршруты восстанавливаются `ReapplyRoutes`.
+маршруты, блокировку IPv6, host-маршруты ко всем серверам) при паузе по
+команде tray «disconnect»: после разрыва соединения маршруты через туннель
+иначе блокировали бы сеть. Идемпотентна — отсутствующие маршруты не
+считаются ошибкой. При возобновлении маршруты восстанавливаются
+`ReapplyRoutes`.
+
+`InterfaceConfig.ServerHosts []string` — IP-адреса всех серверов клиента
+(резервные адреса тоже): на каждый создаётся host-маршрут `/32`/`/128`
+через физический интерфейс. Исключать только основной адрес нельзя — при
+переключении на резервный его трафик уйдёт в туннель (route loop).
 
 ### NAT
 
@@ -319,10 +327,10 @@ VPN-клиент.
 
 ```go
 type Options struct {
-    ServerAddr        string          // "host:port"
-    TUNDevice         string          // имя TUN-интерфейса
+    ServerAddr        string          // первичный "host:port"; используется, если ServerAddrs пуст
+    ServerAddrs       []string        // все адреса в порядке перебора; пусто → [ServerAddr]
     MTU               int
-    LocalAddr         string          // "10.0.0.2/24"
+    LocalAddr         string          // "10.0.0.2/24" (запрос: сервер выдаёт адрес)
     RemoteAddr        string          // адрес шлюза (TUN сервера)
     Transport         string          // "tcp" | "quic" | "auto" (по умолчанию "auto")
     DialTimeout       time.Duration   // таймаут установления QUIC перед fallback (по умолчанию 10s)
@@ -330,7 +338,15 @@ type Options struct {
     DNS               []string        // DNS-серверы (через post_up)
     ReconnectInterval time.Duration
     PostUp            string
+    BlockIPv6         bool            // false → IPv6-трафик идёт мимо VPN
+    ALPN              []string        // tls.alpn
+    Fingerprint       string          // uTLS ClientHello (только TCP)
+    ServerCA          string          // "" pinned | "system" | путь к PEM
+    ServerName        string          // tls.server_name; пусто → hostname адреса
+    IPFamily          string          // "auto" | "ipv4" | "ipv6"
+    StartPaused       bool            // старт в ожидании: Run не подключается и не создаёт TUN
     TUNFactory        func() (tunnel.Tunnel, error) // опционально, для тестов
+    NetworkOps        *NetworkOps     // опционально: подмена SetAddr/ReapplyRoutes/RemoveRoutes
     CertStore         *vtls.CertStore // опционально: hot-reload + приём cert_push
 }
 
@@ -349,6 +365,27 @@ type StatusSnapshot struct {
     LastError string    // текст последней ошибки
 }
 ```
+
+`Options.StartPaused` — старт в режиме ожидания: `Run` не устанавливает
+соединение и не создаёт TUN, пока не вызван `SetPaused(false)`. Ошибка
+создания TUN в этом режиме не завершает `Run`: клиент возвращается в
+ожидание, ошибка попадает в `Status().LastError`, следующая команда
+connect повторяет попытку. В консольном режиме (без `StartPaused`) ошибка
+TUN, как и раньше, завершает `Run` с ошибкой.
+
+TUN создаётся лениво — при первом подключении (`ensureTUN`), а не при
+старте процесса: в ожидании не должно быть ни адаптера, ни маршрутов
+(настройка интерфейса сразу добавляет и default-маршрут через туннель).
+Читатель TUN и хук `post_up` стартуют вместе с адаптером.
+
+`Options.ServerAddrs` — перебор адресов: при каждом подключении клиент
+пробует их по порядку (внутри адреса — транспорт: для `auto` QUIC, затем
+TCP) и останавливается на первом доступном; если недоступны все, ошибка
+перечисляет каждый адрес. Имя для проверки сертификата — `ServerName`, а если
+пусто — hostname текущего адреса: TLS-конфиг пересобирается на каждый адрес
+при наличии `CertStore` (в `cmd/client` он есть всегда). `Status().Server`
+показывает фактически используемый адрес, а до первого подключения —
+первичный. Все адреса исключаются из туннеля (см. `ServerHosts`).
 
 При наличии `CertStore` TLS-конфиг пересобирается на каждый `dial`, а
 `onControl` принимает `MsgCertUpdate` (валидация + атомарное применение
@@ -373,6 +410,24 @@ type StatusSnapshot struct {
 запрошенная во время retry-таймера, не приводит к «фантомному»
 подключению.
 
+### Отложенная инициализация: `Lazy`
+
+```go
+func NewLazy(ctx context.Context, init func(context.Context) (*Client, error), log *slog.Logger) *Lazy
+func (l *Lazy) Connect() error            // при первом вызове: init + SetPaused(false)
+func (l *Lazy) Disconnect()               // SetPaused(true); до init — no-op
+func (l *Lazy) Status() StatusSnapshot    // до init: paused + LastError ошибки init
+```
+
+Служба Windows создаёт клиента так: установщик кладёт только образцы
+конфига и сертификатов, поэтому клиент (чтение конфига, TLS) создаётся при
+первой команде connect. Ошибка инициализации возвращается команде и
+сохраняется в `Status().LastError`; следующая команда повторяет попытку.
+После успешной инициализации конфиг считается прочитанным (замена — после
+перезапуска процесса). `init` обязан создавать клиента с
+`Options.StartPaused: true`: `Run` стартует из `Connect`, и ошибка TUN не
+должна его завершать.
+
 ## Пакет `internal/ipc`
 
 JSON-lines протокол управления демоном из tray: named pipe (Windows)
@@ -387,8 +442,15 @@ type Response struct { ID int64; Ok bool; Error string; Status *Status }
 const ( CmdStatus = "status"; CmdConnect = "connect"; CmdDisconnect = "disconnect"; CmdShutdown = "shutdown" )
 
 func DefaultSocketPath() (string, error) // \\.\pipe\vpn-client / ~/.vpn/vpn-client.sock
-func Listen(path string) (net.Listener, error) // создаёт канал (платформозависимо)
+func Listen(path string) (net.Listener, error) // ACL текущего пользователя
+func ListenService(path string) (net.Listener, error) // Windows: ACL службы (ServiceSDDL)
 func Dial(ctx context.Context, path string) (net.Conn, error)
+
+// Windows: полный доступ SYSTEM и администраторам, чтение и запись —
+// интерактивным пользователям (S-1-5-4). Нужен службе: под LocalSystem
+// ACL текущего пользователя ограничивал бы канал SYSTEM и администраторами,
+// а командует ей vpn-tray обычного пользователя.
+const ServiceSDDL = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)"
 
 func NewServer(ln net.Listener, h Handler, log *slog.Logger) *Server
 func (s *Server) Start()          // accept-loop в фоне
@@ -399,8 +461,35 @@ func (c *Client) Do(ctx context.Context, cmd string) (Response, error) // ком
 func (c *Client) Close() error
 ```
 
-Максимальный кадр — 64 КБ, таймаут одного запроса — 10 с. Подробнее:
-`docs/tray.md`.
+Максимальный кадр — 64 КБ, таймаут одного запроса — 10 с. Команда
+`shutdown` в режиме службы отклоняется обработчиком `cmd/client`
+(службу останавливает только SCM). Подробнее: `docs/tray.md`.
+
+## Пакет `internal/winsvc`
+
+Windows-only: запуск клиента как службы и её состояние для tray.
+
+```go
+const Name = "govpn-client" // имя службы (его же использует MSI-установщик)
+
+var ErrNotUnderSCM error
+
+func Run(run func(ctx context.Context, ready func()) error, log *slog.Logger) error
+func Installed() (bool, error)
+func State() (svc.State, error)
+```
+
+`Run` блокируется до остановки службы: `svc.Handler` переводит её
+StartPending → Running после `ready()` (IPC слушается) и по Stop/Shutdown
+отменяет ctx, дожидается `run` и отчитывается SCM. Ошибка `run` до `ready`
+— код `exitInitFailed`, после — `exitRunFailed` (SCM применит настройки
+восстановления). Вне SCM возвращается `ErrNotUnderSCM` — запуск
+`vpn-client service` из консоли без побочных эффектов.
+
+`Installed`/`State` открывают SCM напрямую с минимальными правами
+(`SC_MANAGER_CONNECT` + `SERVICE_QUERY_STATUS`), а не через
+`svc/mgr` (тот запрашивает полный доступ, который есть только у
+администратора): состояние службы должен видеть обычный tray.
 
 ## Пакет `internal/transport`
 
@@ -443,7 +532,16 @@ type ServerConfig struct{
     ClientLeafValidity time.Duration // client_leaf_validity: срок клиентского листа (0 — 30 дней)
     ...
 }
-type ClientConfig struct{ ServerAddr string; Transport string; DialTimeout time.Duration; MTU int; ... }
+type ClientConfig struct {
+    ServerAddr  string   // первичный адрес
+    ServerAddrs []string // резервные адреса в порядке перебора (server_addrs)
+    Transport   string
+    DialTimeout time.Duration
+    MTU         int
+    ...
+}
+func (c *Config) ServerAddresses() []string // server_addr + server_addrs: trim, пропуск пустых, дедуп
+func (c *Config) ClientServerName() string  // tls.server_name ("" — имя из адреса)
 type NetworkConfig struct {
     Subnet, Gateway string
     DNSServers      []string
@@ -461,3 +559,24 @@ func Load(path string) (*Config, error) // разбор YAML-файла
 
 Семантика `network.routes`: `nil` (ключ отсутствует) → маршрут по умолчанию
 через VPN; явный `routes: []` → без маршрутов.
+
+## Пакет `pkg/logger`
+
+Логгер на `log/slog` и файл лога с ротацией по размеру (для службы
+Windows: при «подключён, но сервер недоступен» клиент пишет предупреждение
+каждые несколько секунд, без ротации файл рос бы неограниченно).
+
+```go
+func New(levelStr, formatStr string, output io.Writer) *slog.Logger
+func MustNew(levelStr, formatStr string, output io.Writer) *slog.Logger
+
+func NewRotatingFile(path string, maxBytes int64) (*RotatingFile, error)
+func (r *RotatingFile) Write(p []byte) (int, error) // io.Writer
+func (r *RotatingFile) Close() error
+```
+
+`NewRotatingFile` при превышении порога переименовывает текущий файл в
+`<path>.1` (предыдущий архив заменяется) и продолжает запись в новый;
+неположительный `maxBytes` отключает ротацию. Каталог файла создаётся
+автоматически. Служба использует `%ProgramData%\govpn\log\vpn-client.log`,
+порог — 10 МБ.
