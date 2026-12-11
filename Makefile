@@ -3,12 +3,15 @@
 GO      ?= go
 BIN_DIR ?= bin
 IMAGE   ?= govpn-server:latest
+# Версия MSI-установщика Windows (make installer-windows VERSION=1.2.3).
+VERSION ?= 0.0.0
 
 .PHONY: all build build-server build-client build-client-windows build-client-mipsle \
         build-client-mips \
         build-tray-windows \
         docker-build docker-run \
         wintun-dll \
+        installer-windows \
         test vet-windows vet fmt check \
         hooks gitleaks \
         certs ca server-cert client-cert revoke \
@@ -88,6 +91,13 @@ wintun-dll:
 		rm -rf wintun wintun-0.14.1.zip
 	@echo "OK: $(BIN_DIR)/wintun.dll (amd64)"
 
+## MSI-установщик Windows-клиента (служба govpn-client + tray).
+## Запускать на Windows-хосте: нужны PowerShell, WiX 5
+## (dotnet tool install --global wix) и wintun.dll (скачивается сам).
+## См. deploy/windows/README.md.
+installer-windows:
+	powershell -NoProfile -ExecutionPolicy Bypass -File deploy/windows/build-installer.ps1 -Version $(VERSION)
+
 ## Тесты
 test:
 	$(GO) test ./... -count=1 -race
@@ -101,6 +111,9 @@ vet-windows:
 	GOOS=windows GOARCH=amd64 CGO_ENABLED=0 $(GO) test -c ./internal/ipc/ -o /dev/null
 	GOOS=windows GOARCH=amd64 CGO_ENABLED=0 $(GO) test -c ./internal/tunnel/ -o /dev/null
 	GOOS=windows GOARCH=amd64 CGO_ENABLED=0 $(GO) test -c ./internal/client/ -o /dev/null
+	GOOS=windows GOARCH=amd64 CGO_ENABLED=0 $(GO) test -c ./internal/winsvc/ -o /dev/null
+	GOOS=windows GOARCH=amd64 CGO_ENABLED=0 $(GO) test -c ./cmd/client/ -o /dev/null
+	GOOS=windows GOARCH=amd64 CGO_ENABLED=0 $(GO) test -c ./cmd/tray/ -o /dev/null
 
 ## Статический анализ и форматирование
 vet:

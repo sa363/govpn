@@ -1,0 +1,158 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!--
+  Установщик VPN-клиента для Windows (MSI, WiX 5): служба govpn-client,
+  tray, wintun.dll и образцы конфига и сертификатов в ProgramData.
+
+  Сборка — deploy/windows/build-installer.ps1: передаёт переменные
+  Version, BinDir и SamplesDir и подключает расширение Util (нужно только
+  для util:ServiceConfig — восстановления службы после сбоя).
+
+  Идентичность клиента — машинная (один сертификат на компьютер): служба
+  работает от LocalSystem и подключается только по команде из tray.
+-->
+<Wix xmlns="http://wixtoolset.org/schemas/v4/wxs"
+     xmlns:util="http://wixtoolset.org/schemas/v4/wxs/util">
+  <?ifndef Version ?>
+    <?error Требуется -d Version=x.y.z (версия продукта) ?>
+  <?endif?>
+  <?ifndef BinDir ?>
+    <?error Требуется -d BinDir=... (каталог с vpn-client.exe, vpn-tray.exe, wintun.dll) ?>
+  <?endif?>
+  <?ifndef SamplesDir ?>
+    <?error Требуется -d SamplesDir=... (каталог с client-sample.yaml и certs) ?>
+  <?endif?>
+
+  <Package
+      Name="VPN Client (govpn)"
+      Manufacturer="govpn"
+      Version="$(var.Version)"
+      UpgradeCode="97B81C60-4F53-4D1F-9C89-6F436154AB18"
+      Scope="perMachine"
+      InstallerVersion="500"
+      Compressed="yes">
+
+    <!-- Старая версия снимается до установки новой (afterInstallInitialize):
+         иначе удаление старого продукта сносило бы уже созданную службу.
+         При неудаче новой установки старая возвращается. -->
+    <MajorUpgrade Schedule="afterInstallInitialize"
+                  DowngradeErrorMessage="A newer version of [ProductName] is already installed." />
+    <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
+
+    <StandardDirectory Id="ProgramFiles64Folder">
+      <Directory Id="INSTALLFOLDER" Name="govpn" />
+    </StandardDirectory>
+
+    <!-- Машинные данные: настоящий client.yaml и сертификаты кладёт сюда
+         администратор вместо образцов. -->
+    <StandardDirectory Id="CommonAppDataFolder">
+      <Directory Id="DATAFOLDER" Name="govpn">
+        <Directory Id="CERTSFOLDER" Name="certs" />
+        <!-- Каталог логов создаёт служба; здесь он нужен только для удаления. -->
+        <Directory Id="LOGFOLDER" Name="log" />
+      </Directory>
+    </StandardDirectory>
+
+    <!-- Ярлыки tray: меню Пуск и общий автозапуск (tray стартует при входе
+         каждого пользователя; соединение он всё равно поднимает только по
+         команде). -->
+    <StandardDirectory Id="ProgramMenuFolder" />
+    <StandardDirectory Id="StartupFolder" />
+
+    <Feature Id="Client" Title="VPN Client" Level="1">
+      <ComponentGroupRef Id="ProductComponents" />
+    </Feature>
+
+    <!-- Удаление машинных данных (client.yaml, настоящие сертификаты, логи)
+         при удалении продукта. Отдельным commit-действием, а не RemoveFile:
+         при обновлении старая версия удаляется штатным образом, и строки
+         RemoveFile выполняются, несмотря на Condition компонента, —
+         так обновление стирало бы конфиг и ключи. Условие
+         NOT UPGRADINGPRODUCTCODE отсекает удаление при major upgrade,
+         а commit-тип гарантирует, что данные не удаляются при откате. -->
+    <CustomAction Id="RemoveDataDir"
+                  Directory="SystemFolder"
+                  ExeCommand="&quot;[SystemFolder]cmd.exe&quot; /c rd /s /q &quot;[CommonAppDataFolder]govpn&quot;"
+                  Execute="commit"
+                  Impersonate="no"
+                  Return="ignore" />
+    <InstallExecuteSequence>
+      <!-- Commit-действие исполняется после успешного завершения сценария;
+           ICE требует лишь размещения в таблице до InstallFinalize. -->
+      <Custom Action="RemoveDataDir" Before="InstallFinalize" Condition="REMOVE=&quot;ALL&quot; AND NOT UPGRADINGPRODUCTCODE" />
+    </InstallExecuteSequence>
+
+    <ComponentGroup Id="ProductComponents">
+      <!-- Служба: исполняемый файл — KeyPath компонента, ServiceInstall
+           указывает именно на него. Учётная запись не задана — LocalSystem. -->
+      <Component Id="cmpClientExe" Directory="INSTALLFOLDER" Guid="8A48FA93-20AD-48F5-884B-CC269D9D9CB0">
+        <File Id="vpnClientExe" Name="vpn-client.exe" KeyPath="yes" Source="$(var.BinDir)\vpn-client.exe" />
+        <ServiceInstall Id="svcClient"
+            Name="govpn-client"
+            DisplayName="VPN Client (govpn)"
+            Description="SSL VPN client. Connects only on command from the tray icon."
+            Type="ownProcess"
+            Start="auto"
+            ErrorControl="normal"
+            Arguments="service" />
+        <!-- Wait=yes: служба останавливается корректно — TUN закрывается,
+             маршруты снимаются — до удаления файлов. -->
+        <ServiceControl Id="svcClientControl" Name="govpn-client" Start="install" Stop="both" Remove="uninstall" Wait="yes" />
+        <!-- Восстановление после сбоя: первые два сбоя — перезапуск через
+             5 секунд, дальше служба остаётся остановленной (сбой нужно
+             диагностировать); счётчик сбрасывается через сутки. Встроенный
+             ServiceConfigFailureActions не используется: WiX предупреждает,
+             что тот механизм Microsoft документирует как ненадёжный. -->
+        <util:ServiceConfig
+            ServiceName="govpn-client"
+            FirstFailureActionType="restart"
+            SecondFailureActionType="restart"
+            ThirdFailureActionType="none"
+            RestartServiceDelayInSeconds="5"
+            ResetPeriodInDays="1" />
+      </Component>
+
+      <Component Id="cmpTrayExe" Directory="INSTALLFOLDER" Guid="7FB0CA11-7531-4060-94ED-6364EC0CCCC3">
+        <File Id="vpnTrayExe" Name="vpn-tray.exe" KeyPath="yes" Source="$(var.BinDir)\vpn-tray.exe">
+          <!-- Объявленные ярлыки принадлежат компоненту exe: для машинной
+               установки это корректно (обычные ярлыки в общем меню Пуск
+               дают ложные ICE38/ICE43/ICE57 про профиль пользователя) и
+               добавляют самовосстановление при запуске. -->
+          <Shortcut Id="scStartMenuTray" Directory="ProgramMenuFolder" Name="VPN Client" Description="VPN client tray" Advertise="yes" />
+          <Shortcut Id="scStartupTray" Directory="StartupFolder" Name="VPN Client" Description="VPN client tray (autostart)" Advertise="yes" />
+        </File>
+      </Component>
+
+      <!-- wintun.dll — рядом с vpn-client.exe: обёртка Wintun ищет DLL в
+           каталоге исполняемого файла. -->
+      <Component Id="cmpWintunDll" Directory="INSTALLFOLDER" Guid="A816BCD3-416C-4B20-932D-7DF8971840EE">
+        <File Id="wintunDll" Name="wintun.dll" KeyPath="yes" Source="$(var.BinDir)\wintun.dll" />
+      </Component>
+
+      <!-- Данные (каталог, образцы, лог и всё, что создаётся после
+           установки) удаляются commit-действием RemoveDataDir; здесь только
+           их размещение и права. -->
+      <Component Id="cmpDataDir" Directory="DATAFOLDER" Guid="940A0B76-96AA-49CD-B05E-CF9A4D56E6A9">
+        <CreateFolder>
+          <!-- Права — только SYSTEM и администраторы (ACE наследуется на
+               certs и log): в client.yaml есть post_up — команда, которую
+               служба выполняет от SYSTEM, поэтому пользователь без прав
+               администратора не должен иметь возможности его подменить. -->
+          <PermissionEx Sddl="O:SYG:SYD:P(A;OICI;FA;;;SY)(A;OICI;FA;;;BA)" />
+        </CreateFolder>
+        <File Id="clientSampleYaml" Name="client-sample.yaml" KeyPath="yes" Source="$(var.SamplesDir)\client-sample.yaml" />
+      </Component>
+
+      <Component Id="cmpCertsDir" Directory="CERTSFOLDER" Guid="B6646E88-F3F0-4FF8-92B1-5E6C74DF8D3B">
+        <File Id="caSampleCrt" Name="ca-sample.crt" KeyPath="yes" Source="$(var.SamplesDir)\certs\ca-sample.crt" />
+        <File Id="clientSampleCrt" Name="client-sample.crt" Source="$(var.SamplesDir)\certs\client-sample.crt" />
+        <File Id="clientSampleKey" Name="client-sample.key" Source="$(var.SamplesDir)\certs\client-sample.key" />
+      </Component>
+
+      <!-- Лог службы создаётся ей самой, поэтому компонент без файлов:
+           запись реестра как KeyPath, каталог нужен для структуры MSI. -->
+      <Component Id="cmpLogDir" Directory="LOGFOLDER" Guid="D7B81B1F-2364-4F14-B239-6640B91DDED8">
+        <RegistryValue Root="HKLM" Key="Software\govpn\Client" Name="LogDir" Type="integer" Value="1" KeyPath="yes" />
+      </Component>
+    </ComponentGroup>
+  </Package>
+</Wix>

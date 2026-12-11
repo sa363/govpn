@@ -42,10 +42,10 @@ jobs:
         run: docker build -f deploy/docker/Dockerfile -t govpn-server:ci .
 
   windows:
-    # Клиент под Windows: сборка, статический анализ и тесты.
+    # Клиент под Windows: сборка, статический анализ, тесты и MSI-установщик.
     # Полноценный E2E-прогон с Wintun недоступен на GitHub runner
     # (нужен Администратор + реальный драйвер) — выполняется вручную.
-    name: Windows client (build + vet + tests)
+    name: Windows client (build + vet + tests + MSI)
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
@@ -58,3 +58,12 @@ jobs:
         run: go vet ./...
       - name: Tests (race)
         run: go test ./... -count=1 -race
+      - name: Install WiX
+        run: dotnet tool install --global wix --version 5.0.2
+      - name: Build MSI
+        run: pwsh -NoProfile -File deploy/windows/build-installer.ps1 -Version 0.0.0
+      - name: Upload MSI
+        uses: actions/upload-artifact@v4
+        with:
+          name: govpn-client-msi
+          path: bin/govpn-client-setup-*-x64.msi
