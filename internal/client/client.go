@@ -111,6 +111,13 @@ type Options struct {
 	// реальные netsh/netlink) и нестандартным платформам. nil — используются
 	// штатные реализации из пакета tunnel.
 	NetworkOps *NetworkOps
+	// StartPaused — начать в режиме ожидания: при старте Run не устанавливает
+	// соединение и не создаёт TUN-интерфейс, а ждёт SetPaused(false)
+	// (команда tray «connect»). Ошибка создания TUN при этом не завершает
+	// Run: клиент возвращается в режим ожидания, а ошибка попадает в
+	// Status().LastError. Используется, когда клиентом управляет только
+	// tray (служба Windows).
+	StartPaused bool
 }
 
 // addresses возвращает адреса сервера в порядке перебора: ServerAddrs,
@@ -296,6 +303,10 @@ func New(tlsConfig *tls.Config, opts Options, log *slog.Logger) (*Client, error)
 			c.removeRoutes = ops.RemoveRoutes
 		}
 	}
+	if opts.StartPaused {
+		c.paused = true
+		c.resumeCh = make(chan struct{})
+	}
 	return c, nil
 }
 
@@ -460,36 +471,12 @@ func dialAddrForFamily(addr, family string) (string, error) {
 
 // Run запускает клиент и блокируется до остановки контекста.
 // При потере соединения автоматически переподключается.
+//
+// TUN-интерфейс создаётся лениво — при первом подключении, а не при старте
+// процесса (см. ensureTUN): в режиме ожидания (StartPaused, пауза по команде
+// tray) клиент не создаёт адаптер и не трогает маршруты.
 func (c *Client) Run(ctx context.Context) error {
-	tun, err := c.setupTUN()
-	if err != nil {
-		return err
-	}
-	c.tunnel = tun
-	defer c.tunnel.Close()
-
-	// Интерфейс настроен на конфиг-адрес; при получении MsgAssignIP
-	// адрес будет переустановлен на выданный сервером.
-	c.mu.Lock()
-	c.ifaceAddr = c.opts.LocalAddr
-	c.mu.Unlock()
-
-	// Долгоживущий читатель TUN: пакеты кладутся в канал, из которого
-	// sendLoop текущего соединения берёт их. Живёт весь Run и завершается
-	// только при закрытии TUN (не зависит от соединений).
-	c.packets = make(chan []byte, 64)
-	c.tunnelReadErr = make(chan error, 1)
-	go c.tunnelReader()
-
-	if c.opts.PostUp != "" {
-		if err := c.runHook(c.opts.PostUp); err != nil {
-			c.log.Warn("post_up hook failed", "error", err)
-		}
-		c.log.Info("post_up hook executed")
-	}
-	if len(c.opts.DNS) > 0 {
-		c.log.Info("DNS servers (apply via post_up hook)", "servers", c.opts.DNS)
-	}
+	defer c.closeTUN()
 
 	// Закрываем текущее соединение при отмене контекста,
 	// чтобы блокирующие циклы чтения завершились.
@@ -522,11 +509,35 @@ func (c *Client) Run(ctx context.Context) error {
 			return nil
 		}
 
+		err := c.ensureTUN()
+		if err != nil {
+			if !c.opts.StartPaused {
+				return err
+			}
+			// Клиентом управляет tray: ошибка TUN не завершает процесс.
+			// Возвращаемся в режим ожидания, ошибка видна в Status
+			// (LastError); следующая команда connect повторит попытку.
+			c.log.Error("TUN setup failed, waiting for reconnect", "error", err)
+			c.SetPaused(true)
+			c.mu.Lock()
+			c.lastErr = err
+			c.mu.Unlock()
+			continue
+		}
+
+		// Пауза могла прийти, пока создавался адаптер: SetPaused тогда ещё
+		// не видела c.tunnel и не сняла маршруты. Снимаем их здесь — иначе
+		// трафик уйдёт в туннель без соединения — и ждём возобновления.
+		if c.isPaused() {
+			c.removeTunnelRoutes()
+			continue
+		}
+
 		// Маршруты могли быть сняты при паузе — восстанавливаем их перед
 		// установлением соединения, иначе трафик в туннель не пойдёт.
 		c.restoreRoutesIfNeeded()
 
-		err := c.runOnce(ctx)
+		err = c.runOnce(ctx)
 		if err == nil {
 			return nil
 		}
@@ -632,6 +643,33 @@ func (c *Client) Status() StatusSnapshot {
 	return s
 }
 
+// isPaused сообщает, приостановлен ли клиент (SetPaused / StartPaused).
+func (c *Client) isPaused() bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.paused
+}
+
+// removeTunnelRoutes снимает маршруты интерфейса (пауза) и помечает их
+// routesDown, чтобы следующее подключение восстановило их
+// (restoreRoutesIfNeeded). Без TUN (пауза до первого подключения) — no-op.
+func (c *Client) removeTunnelRoutes() {
+	c.mu.Lock()
+	// Флаг выставляем под мьютексом для видимости в Run; сами маршруты
+	// снимаются вне мьютекса: netsh/ip могут занимать десятки миллисекунд,
+	// а Status-запросы tray не должны ждать.
+	c.routesDown = c.tunnel != nil
+	tun := c.tunnel
+	cfg := c.interfaceConfig(c.ifaceAddr, c.ifaceAddr6)
+	c.mu.Unlock()
+
+	if tun != nil {
+		if err := c.removeRoutes(tun.Name(), cfg); err != nil {
+			c.log.Warn("remove routes on pause failed", "error", err)
+		}
+	}
+}
+
 // SetPaused приостанавливает (paused=true) или возобновляет (false)
 // VPN-соединение по команде tray. При паузе текущее соединение
 // разрывается, маршруты туннеля снимаются (трафик идёт напрямую, а не в
@@ -653,19 +691,9 @@ func (c *Client) SetPaused(paused bool) {
 			_ = c.conn.Close()
 		}
 		c.resumeCh = make(chan struct{})
-		// Маршруты снимаются вне мьютекса (netsh/ip могут занимать
-		// десятки миллисекунд — Status-запросы tray не должны ждать);
-		// флаг выставляем под мьютексом для видимости в Run.
-		c.routesDown = c.tunnel != nil
-		tun := c.tunnel
-		cfg := c.interfaceConfig(c.ifaceAddr, c.ifaceAddr6)
 		c.mu.Unlock()
 
-		if tun != nil {
-			if err := c.removeRoutes(tun.Name(), cfg); err != nil {
-				c.log.Warn("remove routes on pause failed", "error", err)
-			}
-		}
+		c.removeTunnelRoutes()
 		return
 	}
 
@@ -1136,6 +1164,67 @@ func (c *Client) setupTUN() (tunnel.Tunnel, error) {
 		"routes", len(c.opts.Routes))
 
 	return tun, nil
+}
+
+// ensureTUN создаёт TUN-интерфейс и запускает его обслуживание (читатель,
+// post_up) при первом подключении, а не при старте процесса. Идемпотентна:
+// вызывается в начале каждой итерации Run, пока адаптер не создан.
+//
+// Ленивое создание — условие работы в режиме ожидания: настройка адаптера
+// (ConfigureInterface) добавляет и default-маршрут через туннель, поэтому
+// клиент, стартовавший в паузе (StartPaused — служба Windows), не должен
+// создавать его до команды tray «connect».
+//
+// Запись c.tunnel и c.ifaceAddr идёт под c.mu: IPC-сервер стартует раньше
+// Run, и SetPaused/Status читают эти поля параллельно с созданием адаптера.
+func (c *Client) ensureTUN() error {
+	c.mu.Lock()
+	tun := c.tunnel
+	c.mu.Unlock()
+	if tun != nil {
+		return nil
+	}
+
+	tun, err := c.setupTUN()
+	if err != nil {
+		return err
+	}
+
+	c.mu.Lock()
+	c.tunnel = tun
+	// Интерфейс настроен на конфиг-адрес; при получении MsgAssignIP
+	// адрес будет переустановлен на выданный сервером.
+	c.ifaceAddr = c.opts.LocalAddr
+	c.mu.Unlock()
+
+	// Долгоживущий читатель TUN: пакеты кладутся в канал, из которого
+	// sendLoop текущего соединения берёт их. Живёт весь Run и завершается
+	// только при закрытии TUN (не зависит от соединений).
+	c.packets = make(chan []byte, 64)
+	c.tunnelReadErr = make(chan error, 1)
+	go c.tunnelReader()
+
+	if c.opts.PostUp != "" {
+		if err := c.runHook(c.opts.PostUp); err != nil {
+			c.log.Warn("post_up hook failed", "error", err)
+		}
+		c.log.Info("post_up hook executed")
+	}
+	if len(c.opts.DNS) > 0 {
+		c.log.Info("DNS servers (apply via post_up hook)", "servers", c.opts.DNS)
+	}
+	return nil
+}
+
+// closeTUN закрывает TUN-интерфейс при выходе из Run, если он был создан
+// (см. ensureTUN): в режиме ожидания адаптера может не быть.
+func (c *Client) closeTUN() {
+	c.mu.Lock()
+	tun := c.tunnel
+	c.mu.Unlock()
+	if tun != nil {
+		_ = tun.Close()
+	}
 }
 
 // runHook — платформозависимая реализация в hook_unix.go / hook_windows.go.
