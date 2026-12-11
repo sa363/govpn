@@ -12,8 +12,10 @@ import (
 	"time"
 
 	"github.com/getlantern/systray"
+	"golang.org/x/sys/windows/svc"
 
 	"vpn/internal/ipc"
+	"vpn/internal/winsvc"
 )
 
 // Иконки состояний. Windows требует именно .ico (LoadImageW), PNG не
@@ -43,6 +45,11 @@ var (
 	mExit   *systray.MenuItem
 
 	daemon *exec.Cmd // демон, запущенный этим процессом (nil — если не мы)
+
+	// serviceMode — демон это служба Windows (winsvc.Name): её запускает и
+	// останавливает SCM, tray только шлёт команды по IPC. false — портативный
+	// режим: tray сам запускает vpn-client.exe -ipc рядом с собой.
+	serviceMode bool
 )
 
 // main — точка входа tray-процесса. systray.Run блокирует до Quit,
@@ -62,6 +69,14 @@ func main() {
 		ipcPath = p
 	}
 
+	// Состояние службы SCM отдаёт и без прав администратора. Если запросить
+	// его не удалось, работаем как в портативном режиме.
+	if installed, err := winsvc.Installed(); err != nil {
+		fmt.Fprintf(os.Stderr, "query service %s: %v\n", winsvc.Name, err)
+	} else {
+		serviceMode = installed
+	}
+
 	if logPath == "" {
 		if dir, err := os.UserCacheDir(); err == nil {
 			logPath = filepath.Join(dir, "vpn", "vpn-tray.log")
@@ -76,12 +91,18 @@ func onReady() {
 	mStatus = systray.AddMenuItem("Status: Disconnected", "VPN client state")
 	mToggle = systray.AddMenuItem("Connect", "Establish VPN connection")
 	mExit = systray.AddMenuItem("Exit", "Stop the VPN client and quit tray")
+	if serviceMode {
+		// Службу останавливает только SCM (с правами администратора): выход
+		// из tray её не трогает.
+		mExit.SetTooltip("Quit tray; the service and the connection keep running")
+	}
 
 	systray.SetTooltip("VPN client")
 	systray.SetIcon(iconDisconnected)
 
-	// Демон: если IPC-канал ещё недоступен, запускаем vpn-client -ipc
-	// и ждём появления канала (пользователь может запустить демон сам).
+	// Демон: если IPC-канал ещё недоступен, в портативном режиме запускаем
+	// vpn-client -ipc и ждём появления канала (пользователь может запустить
+	// демон сам); со службой просто ждём, пока она поднимется.
 	go ensureDaemon()
 
 	// Клики меню. ClickedCh небуферизован: читаем немедленно.
@@ -103,9 +124,13 @@ func onReady() {
 
 	go func() {
 		for range mExit.ClickedCh {
-			// Корректное завершение демона (ответ успеет вернуться:
-			// shutdown в демоне откладывается на 100 мс).
-			_, _ = sendCmd(ipcPath, ipc.CmdShutdown)
+			// Портативный режим — корректное завершение демона (ответ успеет
+			// вернуться: shutdown в демоне откладывается на 100 мс), даже если
+			// демон запущен вручную, а не нами. Службу останавливает только
+			// SCM: выход из tray оставляет её и соединение как есть.
+			if !serviceMode {
+				_, _ = sendCmd(ipcPath, ipc.CmdShutdown)
+			}
 			systray.Quit()
 		}
 	}()
@@ -129,12 +154,13 @@ func pollLoop() {
 }
 
 // applyStatus обновляет меню, тултип и иконку по состоянию демона.
-// nil означает, что демон недоступен.
+// nil означает, что демон недоступен по IPC.
 func applyStatus(st *ipc.Status) {
 	if st == nil {
-		mStatus.SetTitle("Status: Daemon offline")
-		mStatus.SetTooltip("vpn-client is not running")
-		systray.SetTooltip("VPN client — daemon not running")
+		title, hint := offlineStatus()
+		mStatus.SetTitle(title)
+		mStatus.SetTooltip(hint)
+		systray.SetTooltip("VPN client — " + hint)
 		systray.SetIcon(iconDisconnected)
 		mToggle.SetTitle("Connect")
 		mToggle.Disable()
@@ -175,6 +201,30 @@ func applyStatus(st *ipc.Status) {
 	}
 }
 
+// offlineStatus описывает для меню состояние, когда демон не отвечает по
+// IPC. Со службой это не обязательно авария: она может ещё запускаться или
+// быть остановлена администратором — тогда tray показывает её состояние
+// по SCM (запрос состояния не требует прав администратора).
+func offlineStatus() (title, hint string) {
+	if !serviceMode {
+		return "Status: Daemon offline", "vpn-client is not running"
+	}
+	state, err := winsvc.State()
+	if err != nil {
+		return "Status: Service unavailable", "Cannot query service " + winsvc.Name + ": " + err.Error()
+	}
+	switch state {
+	case svc.StartPending:
+		return "Status: Service starting…", "Service " + winsvc.Name + " is starting"
+	case svc.StopPending:
+		return "Status: Service stopping…", "Service " + winsvc.Name + " is stopping"
+	case svc.Running:
+		return "Status: Service not responding", "Service " + winsvc.Name + " is running, but the control channel is unavailable"
+	default:
+		return "Status: Service stopped", "Start the service as administrator: sc start " + winsvc.Name + " (or reboot)"
+	}
+}
+
 // onExit выполняется на потоке событий перед завершением процесса.
 // Демон к этому моменту уже получил shutdown (см. обработчик Exit);
 // здесь только закрываем handle, если демон был запущен нами.
@@ -184,17 +234,20 @@ func onExit() {
 	}
 }
 
-// ensureDaemon запускает демон, если IPC-канал недоступен.
+// ensureDaemon добивается доступа к демону по IPC. В портативном режиме
+// запускает его, если канал недоступен; со службой ничего не запускает —
+// только даёт ей время подняться (она может ещё стартовать после входа
+// пользователя). Дальше состояние отслеживает pollLoop.
 func ensureDaemon() {
-	// Даём уже запущенному демону (или остаткам предыдущего tray)
-	// шанс ответить.
+	// Даём уже запущенному демону (или остаткам предыдущего tray) шанс
+	// ответить.
 	wait := daemonWaitTimeout
 	for {
 		if _, err := queryStatus(ipcPath); err == nil {
 			return // демон уже работает (запущен нами ранее или вручную)
 		}
-		if wait <= 0 {
-			return // не нашли демон — tray остаётся в режиме "offline"
+		if wait <= 0 || serviceMode {
+			return // не дождались: tray остаётся "offline", пока канал не появится
 		}
 
 		// Запускаем демон один раз.
@@ -237,10 +290,14 @@ func startDaemon() (*exec.Cmd, error) {
 	cmd := exec.Command(bin, args...)
 
 	if logPath != "" {
-		f, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
-		if err == nil {
-			cmd.Stdout = f
-			cmd.Stderr = f
+		// Каталог кеша может не существовать (первый запуск): без этого
+		// файл не открывался, и логи демона молча терялись.
+		if err := os.MkdirAll(filepath.Dir(logPath), 0o700); err == nil {
+			f, err := os.OpenFile(logPath, os.O_CREATE|os.O_APPEND|os.O_WRONLY, 0o600)
+			if err == nil {
+				cmd.Stdout = f
+				cmd.Stderr = f
+			}
 		}
 	}
 
