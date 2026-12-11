@@ -1,0 +1,277 @@
+name: Release
+
+# Сборка релиза: тесты → сборка всех платформ → GitHub Release с файлами и
+# SHA256SUMS; образ сервера публикуется в GHCR (ghcr.io/<владелец>/govpn-server).
+#
+# Запуск — пуш тега vX.Y.Z (например, v1.2.3). Формат строгий: MSI допускает
+# только числовую версию major.minor.build, поэтому теги с суффиксом
+# (v1.2.3-rc1) отклоняются.
+#
+# Ручной запуск (Actions → Release → Run workflow):
+#   - на ветке — собирает те же файлы, но оставляет их артефактами запуска:
+#     способ проверить пайплайн без тега (ничего не публикуется);
+#   - на теге — пересобирает файлы уже существующего релиза.
+
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  version:
+    name: Version
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      version: ${{ steps.version.outputs.version }}
+      label: ${{ steps.version.outputs.label }}
+      publish: ${{ steps.version.outputs.publish }}
+    steps:
+      - name: Determine version
+        id: version
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [[ "$GITHUB_REF_TYPE" == "tag" ]]; then
+              if [[ ! "$GITHUB_REF_NAME" =~ ^v([0-9]+\.[0-9]+\.[0-9]+)$ ]]; then
+                  echo "::error::Тег '$GITHUB_REF_NAME' не соответствует шаблону vX.Y.Z (например, v1.2.3)."
+                  exit 1
+              fi
+              # version — числовая (MSI, .ipk, тег образа); label — в именах файлов.
+              version="${BASH_REMATCH[1]}"
+              label="$version"
+              publish=true
+          else
+              # Ветка: версия-заглушка, публикация выключена.
+              version="0.0.0"
+              label="0.0.0-dev.${GITHUB_SHA:0:7}"
+              publish=false
+          fi
+          echo "version=$version" >> "$GITHUB_OUTPUT"
+          echo "label=$label" >> "$GITHUB_OUTPUT"
+          echo "publish=$publish" >> "$GITHUB_OUTPUT"
+          echo "version=$version label=$label publish=$publish"
+
+  linux:
+    name: Linux (vet + tests + packages)
+    needs: version
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      LABEL: ${{ needs.version.outputs.label }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+      - name: Vet
+        run: go vet ./...
+      - name: Tests (race)
+        run: go test ./... -count=1 -race
+      - name: Build
+        run: |
+          set -euo pipefail
+          mkdir -p dist
+          # Сборочные каталоги — во временном каталоге: в dist/ должны остаться
+          # только готовые файлы, её содержимое целиком уходит в артефакт и релиз.
+          stage="$(mktemp -d)"
+          trap 'rm -rf "$stage"' EXIT
+
+          # go_build <пакет> <архитектура> <выходной файл> — статическая сборка
+          # релиза: -trimpath, без таблицы символов и DWARF (как в Dockerfile
+          # и в сборках для роутеров).
+          go_build() {
+              CGO_ENABLED=0 GOOS=linux GOARCH="$2" go build -trimpath -ldflags "-s -w" -o "$3" "$1"
+          }
+
+          # pack <имя каталога в $stage> → dist/<имя>.tar.gz с этим каталогом в корне.
+          pack() {
+              tar -C "$stage" -czf "dist/$1.tar.gz" "$1"
+          }
+
+          for arch in amd64 arm64; do
+              name="govpn-server_${LABEL}_linux_${arch}"
+              mkdir -p "$stage/$name/configs"
+              go_build ./cmd/server "$arch" "$stage/$name/vpn-server"
+              # PKI-утилиты: сертификаты генерируются на хосте сервера.
+              for util in genca genserver genclient revoke; do
+                  go_build "./scripts/$util" "$arch" "$stage/$name/$util"
+              done
+              cp configs/server.yaml.example "$stage/$name/configs/"
+              cp deploy/vpn-server.service "$stage/$name/"
+              pack "$name"
+
+              name="govpn-client_${LABEL}_linux_${arch}"
+              mkdir -p "$stage/$name/configs"
+              go_build ./cmd/client "$arch" "$stage/$name/vpn-client"
+              cp configs/client.yaml.example "$stage/$name/configs/"
+              cp deploy/vpn-client.service "$stage/$name/"
+              pack "$name"
+          done
+
+          # Роутеры: флаги кросс-сборки (GOMIPS=softfloat) — в Makefile.
+          make build-client-mipsle build-client-mips
+
+          # Keenetic KN-3010: бинарник под SDK-сборку (deploy/keenetic/).
+          name="govpn-client_${LABEL}_linux_mipsle"
+          mkdir -p "$stage/$name"
+          cp bin/vpn-client-mipsle "$stage/$name/"
+          pack "$name"
+
+          # OpenWrt ath79 (TP-Link TL-MR3020): тот же бинарник и .ipk-пакет
+          # с init-скриптом и шаблоном конфига.
+          name="govpn-client_${LABEL}_linux_mips"
+          mkdir -p "$stage/$name"
+          cp bin/vpn-client-mips "$stage/$name/"
+          pack "$name"
+          PKG_VERSION="$VERSION" bash deploy/openwrt/package-vpn-client.sh
+          cp "deploy/openwrt/out/vpn-client_${VERSION}-1_mips_24kc.ipk" dist/
+
+          ls -l dist
+          if find dist -mindepth 1 -type d | grep -q .; then
+              echo "::error::В dist/ оказались каталоги — в релиз должны попасть только файлы."
+              exit 1
+          fi
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: linux-assets
+          path: dist/*
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+
+  windows:
+    name: Windows client (vet + tests + MSI + portable)
+    needs: version
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
+      LABEL: ${{ needs.version.outputs.label }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-go@v5
+        with:
+          go-version: "1.26"
+      - name: Vet
+        run: go vet ./...
+      - name: Tests (race)
+        run: go test ./... -count=1 -race
+      - name: Install WiX
+        run: dotnet tool install --global wix --version 5.0.2
+      - name: Build MSI
+        run: |
+          New-Item -ItemType Directory -Force dist | Out-Null
+          # Скрипт сам собирает vpn-client.exe и vpn-tray.exe в bin\ и кладёт
+          # туда же wintun.dll — эти же файлы пойдут в портативный zip.
+          $installerArgs = @(
+              '-NoProfile', '-File', 'deploy/windows/build-installer.ps1',
+              '-Version', $env:VERSION,
+              '-OutputPath', "dist\govpn-client-setup-${env:LABEL}-x64.msi"
+          )
+          pwsh @installerArgs
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+      - name: Portable zip
+        run: |
+          # Портативный режим (docs/tray.md): оба exe и wintun.dll в одном
+          # каталоге, конфиг — в configs\ рядом с ними. Сборка идёт во
+          # временном каталоге, чтобы в dist\ остались только готовые файлы.
+          $portable = Join-Path $env:RUNNER_TEMP 'portable'
+          New-Item -ItemType Directory -Force (Join-Path $portable 'configs') | Out-Null
+          Copy-Item bin\vpn-client.exe, bin\vpn-tray.exe, bin\wintun.dll $portable
+          Copy-Item configs\client.yaml.example (Join-Path $portable 'configs')
+          Compress-Archive -Path (Join-Path $portable '*') -DestinationPath "dist\govpn-client_${env:LABEL}_windows_amd64.zip"
+      - name: Upload
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-assets
+          path: dist/*
+          if-no-files-found: error
+          overwrite: true
+          retention-days: 14
+
+  docker:
+    # Образ сервера → GHCR. Зависит только от linux-задания (тесты прошли);
+    # от публикации GitHub Release не зависит: при сбое push образ можно
+    # перезапустить кнопкой Re-run failed jobs, релиз с файлами уже стоит.
+    name: Docker image (build + push to GHCR)
+    needs: [version, linux]
+    if: needs.version.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+      packages: write
+    steps:
+      - uses: actions/checkout@v4
+      # QEMU для arm64: runtime-стадия образа (apt-get) выполняется на целевой
+      # платформе, а на runner'ах эмуляторов нет (в отличие от Docker Desktop).
+      - uses: docker/setup-qemu-action@v4
+        with:
+          platforms: arm64
+      - name: Log in to GHCR
+        env:
+          GHCR_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: echo "$GHCR_TOKEN" | docker login ghcr.io -u "$GITHUB_ACTOR" --password-stdin
+      - name: Build and push
+        env:
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          # Владелец — в нижнем регистре: GHCR не принимает заглавные в имени.
+          image="ghcr.io/${GITHUB_REPOSITORY_OWNER,,}/govpn-server"
+          # Go-стадию Dockerfile кросс-компилирует под TARGETARCH нативно —
+          # под QEMU остаётся только apt-get в runtime-стадии. Драйвер
+          # container нужен потому, что стандартный драйвер docker не собирает
+          # multi-platform манифесты.
+          docker buildx create --use --name release --driver docker-container
+          docker buildx build \
+              --platform linux/amd64,linux/arm64 \
+              -f deploy/docker/Dockerfile \
+              -t "$image:$VERSION" -t "$image:latest" \
+              --push .
+
+  release:
+    name: GitHub Release
+    needs: [version, linux, windows]
+    if: needs.version.outputs.publish == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          pattern: "*-assets"
+          path: dist
+          merge-multiple: true
+      - name: Checksums
+        run: |
+          set -euo pipefail
+          ls -l dist
+          cd dist
+          sha256sum -- * | sort -k2 > SHA256SUMS
+      - name: Publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+          GH_REPO: ${{ github.repository }}
+          TAG: ${{ github.ref_name }}
+          VERSION: ${{ needs.version.outputs.version }}
+        run: |
+          set -euo pipefail
+          if gh release view "$TAG" --repo "$GH_REPO" >/dev/null 2>&1; then
+              # Повторный запуск: обновляем файлы, релиз не дублируется.
+              gh release upload "$TAG" dist/* --clobber --repo "$GH_REPO"
+          else
+              gh release create "$TAG" dist/* --repo "$GH_REPO" --verify-tag \
+                  --title "v$VERSION" --generate-notes
+          fi

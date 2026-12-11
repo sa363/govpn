@@ -7,9 +7,16 @@
 # Запуск требует доступа к TUN и сетевым привилегий на хосте:
 #   --network host --device /dev/net/tun --cap-add NET_ADMIN --cap-add NET_RAW
 # Подробности — deploy/docker/README.md.
-FROM golang:1.26-alpine AS build
+# Сборочная стадия всегда идёт на платформе хоста (BUILDPLATFORM), а целевая
+# архитектура приходит от buildx (TARGETARCH): образ для linux/arm64 собирается
+# кросс-компиляцией, а не под QEMU. Без --platform TARGETARCH совпадает с
+# платформой демона — обычная сборка (make docker-build) не меняется.
+FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS build
 
 WORKDIR /src
+
+# TARGETOS/TARGETARCH заполняет BuildKit.
+ARG TARGETOS TARGETARCH
 
 # Сначала зависимости — слой кэшируется и не пересобирается при правке кода.
 COPY go.mod go.sum ./
@@ -17,7 +24,7 @@ RUN go mod download
 
 COPY . .
 # CGO не нужен: сборка статическая, версия Go совпадает с CI.
-RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags "-s -w" \
+RUN CGO_ENABLED=0 GOOS=$TARGETOS GOARCH=$TARGETARCH go build -trimpath -ldflags "-s -w" \
     -o /out/vpn-server ./cmd/server
 
 FROM debian:bookworm-slim

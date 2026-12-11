@@ -10,6 +10,7 @@
 #   ./package-vpn-client.sh [архитектура]
 #   # архитектура по умолчанию: mips_24kc (ath79, OpenWrt 19.07+)
 #   # для старых веток (ar71xx): ./package-vpn-client.sh ar71xx
+#   # версия пакета: PKG_VERSION=1.2.3 ./package-vpn-client.sh (по умолчанию 1.0.0)
 #
 # Результат: vpn-client_<версия>-<release>_<архитектура>.ipk в ./out/
 set -euo pipefail
@@ -19,7 +20,8 @@ REPO_ROOT="$(cd "$SCRIPT_DIR/../.." && pwd)"
 
 ARCH="${1:-mips_24kc}"
 PKG_NAME="vpn-client"
-PKG_VERSION="1.0.0"
+# Версию задаёт релизный workflow (тег), локально — по умолчанию 1.0.0.
+PKG_VERSION="${PKG_VERSION:-1.0.0}"
 PKG_RELEASE="1"
 OUT_DIR="$SCRIPT_DIR/out"
 WORK_DIR="$(mktemp -d)"

@@ -29,6 +29,11 @@ route не меняется, остальной трафик — напряму�
 
 Результат: `deploy/openwrt/out/vpn-client_1.0.0-1_mips_24kc.ipk`
 
+Версия пакета — `PKG_VERSION` (по умолчанию `1.0.0`):
+`PKG_VERSION=1.2.3 ./deploy/openwrt/package-vpn-client.sh` →
+`vpn-client_1.2.3-1_mips_24kc.ipk`. Готовый `.ipk` каждого релиза лежит на
+странице Releases вместе с `vpn-client-mips`.
+
 Скрипт сам собирает бинарник (`make build-client-mips`), если `bin/vpn-client-mips`
 не найден.
 
