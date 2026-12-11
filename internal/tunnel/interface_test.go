@@ -387,12 +387,57 @@ func TestRemoveHostFromTunnelOnLink(t *testing.T) {
 	}
 }
 
-// TestRemoveHostFromTunnelPure: невалидный адрес → ошибка; IPv6 — пропуск.
+// TestRemoveHostFromTunnelPure: невалидный адрес → ошибка; если default-маршрута
+// нужного семейства нет — маршрута не было, удалять нечего. Заглушка netlink
+// обязательна: без неё тест ходит в ядро машины, где его запустили, и на хосте
+// с IPv6 default-маршрутом падает с EPERM у непривилегированного пользователя.
 func TestRemoveHostFromTunnelPure(t *testing.T) {
+	m := &netlinkMock{}
+	m.install(t)
+
 	if err := removeHostFromTunnel("tun0", "not-an-ip"); err == nil {
 		t.Fatal("expected error for invalid host")
 	}
 	if err := removeHostFromTunnel("tun0", "2001:db8::1"); err != nil {
-		t.Fatalf("IPv6 should be skipped (tunnel is v4-only): %v", err)
+		t.Fatalf("no IPv6 default route should not be an error: %v", err)
+	}
+	if len(m.dels) != 0 {
+		t.Fatalf("route delete calls = %d, want 0", len(m.dels))
+	}
+}
+
+// TestRemoveHostFromTunnelIPv6: host-маршрут /128 к IPv6-серверу снимается
+// через физический интерфейс (зеркально TestExcludeHostFromTunnelIPv6).
+func TestRemoveHostFromTunnelIPv6(t *testing.T) {
+	m := &netlinkMock{
+		links: map[int]netlink.Link{
+			1: &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "eth0"}},
+			2: &netlink.Dummy{LinkAttrs: netlink.LinkAttrs{Name: "tun0"}},
+		},
+		routes: []netlink.Route{
+			{Dst: nil, Gw: net.ParseIP("fe80::1"), LinkIndex: 1}, // физический default v6
+			{Dst: nil, LinkIndex: 2},                             // туннельный default v6
+		},
+	}
+	m.install(t)
+
+	if err := removeHostFromTunnel("tun0", "2a0d:6c2:16::11c"); err != nil {
+		t.Fatalf("removeHostFromTunnel v6: %v", err)
+	}
+	if len(m.dels) != 1 {
+		t.Fatalf("route delete calls = %d, want 1", len(m.dels))
+	}
+	d := m.dels[0]
+	if d.Dst == nil || d.Dst.IP.String() != "2a0d:6c2:16::11c" || d.Dst.Mask.String() != "ffffffffffffffffffffffffffffffff" {
+		t.Fatalf("unexpected dst: %v", d.Dst)
+	}
+	if d.LinkIndex != 1 {
+		t.Fatalf("link index = %d, want 1 (physical eth0)", d.LinkIndex)
+	}
+	if d.Gw == nil || d.Gw.String() != "fe80::1" {
+		t.Fatalf("gw = %v, want fe80::1", d.Gw)
+	}
+	if d.Scope != netlink.SCOPE_UNIVERSE {
+		t.Fatalf("scope = %d, want %d (universe)", d.Scope, netlink.SCOPE_UNIVERSE)
 	}
 }
