@@ -370,6 +370,92 @@ func TestServerCA(t *testing.T) {
 	}
 }
 
+// TestServerAddresses: адреса для перебора — server_addr первым, затем
+// server_addrs; пустые строки и дубликаты отбрасываются.
+func TestServerAddresses(t *testing.T) {
+	tests := []struct {
+		name string
+		cfg  *Config
+		want []string
+	}{
+		{
+			name: "only server_addr (old configs)",
+			cfg:  &Config{Client: &ClientConfig{ServerAddr: "a.example.com:443"}},
+			want: []string{"a.example.com:443"},
+		},
+		{
+			name: "server_addr plus list",
+			cfg: &Config{Client: &ClientConfig{
+				ServerAddr:  "a.example.com:443",
+				ServerAddrs: []string{"b.example.com:443", "c.example.com:443"},
+			}},
+			want: []string{"a.example.com:443", "b.example.com:443", "c.example.com:443"},
+		},
+		{
+			name: "only list",
+			cfg: &Config{Client: &ClientConfig{
+				ServerAddrs: []string{"b.example.com:443"},
+			}},
+			want: []string{"b.example.com:443"},
+		},
+		{
+			name: "trim, skip empty, dedupe case-insensitive",
+			cfg: &Config{Client: &ClientConfig{
+				ServerAddr:  " a.example.com:443 ",
+				ServerAddrs: []string{"", "A.EXAMPLE.COM:443", "b.example.com:443"},
+			}},
+			want: []string{"a.example.com:443", "b.example.com:443"},
+		},
+		{name: "empty", cfg: &Config{Client: &ClientConfig{}}, want: nil},
+		{name: "no client section", cfg: &Config{}, want: nil},
+	}
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := tt.cfg.ServerAddresses(); !reflect.DeepEqual(got, tt.want) {
+				t.Fatalf("ServerAddresses() = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestLoadServerAddrsAndServerName: ключи server_addrs и tls.server_name
+// читаются из YAML.
+func TestLoadServerAddrsAndServerName(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "client.yaml")
+	cfgData := `
+client:
+  server_addr: "vpn.example.com:443"
+  server_addrs:
+    - "vpn2.example.com:443"
+    - "203.0.113.10:443"
+  cert_file: "certs/client.crt"
+  key_file: "certs/client.key"
+  ca_file: "certs/ca.crt"
+  local_addr: "10.0.0.2"
+
+tls:
+  server_name: "vpn.example.com"
+
+network:
+  subnet: "10.0.0.0/24"
+`
+	if err := os.WriteFile(path, []byte(cfgData), 0o600); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg, err := Load(path)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	want := []string{"vpn.example.com:443", "vpn2.example.com:443", "203.0.113.10:443"}
+	if got := cfg.ServerAddresses(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("ServerAddresses() = %v, want %v", got, want)
+	}
+	if got := cfg.ClientServerName(); got != "vpn.example.com" {
+		t.Fatalf("ClientServerName() = %q, want vpn.example.com", got)
+	}
+}
+
 // TestCertAutoRenewEnabled: по умолчанию включено, явный false выключает,
 // значение читается из YAML.
 func TestCertAutoRenewEnabled(t *testing.T) {

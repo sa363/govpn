@@ -96,11 +96,15 @@ func ConfigureInterface(name string, config *InterfaceConfig) error {
 // смены адреса (ReapplyRoutes). Идемпотентна: существующие маршруты
 // заменяются, а не дублируются.
 func applyRoutes(name string, idx int, config *InterfaceConfig) error {
-	// Адрес VPN-сервера исключаем из туннеля хост-маршрутом /32 через
-	// физический интерфейс: иначе default-маршрут через туннель «съедает»
-	// трафик к самому серверу и соединение рвётся (route loop).
-	if config.ServerHost != "" {
-		if err := excludeHostFromTunnel(name, config.ServerHost); err != nil {
+	// Адреса VPN-серверов исключаем из туннеля хост-маршрутами /32 (или
+	// /128) через физический интерфейс: иначе default-маршрут через туннель
+	// «съедает» трафик к самому серверу и соединение рвётся (route loop).
+	// Адресов может быть несколько (резервные серверы) — исключаются все.
+	for _, host := range config.ServerHosts {
+		if host == "" {
+			continue
+		}
+		if err := excludeHostFromTunnel(name, host); err != nil {
 			return err
 		}
 	}
@@ -255,9 +259,12 @@ func RemoveRoutes(name string, config *InterfaceConfig) error {
 		}
 	}
 
-	// Host-маршрут к серверу (через физический интерфейс).
-	if config.ServerHost != "" {
-		if err := delHostFromTunnel(name, config.ServerHost); err != nil {
+	// Host-маршруты к серверам (через физический интерфейс).
+	for _, host := range config.ServerHosts {
+		if host == "" {
+			continue
+		}
+		if err := delHostFromTunnel(name, host); err != nil {
 			return &ErrTUNConfigureFailed{Name: name, Err: err}
 		}
 	}

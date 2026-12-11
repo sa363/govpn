@@ -1,6 +1,7 @@
 package client
 
 import (
+	"reflect"
 	"strings"
 	"testing"
 
@@ -205,5 +206,44 @@ func TestOptionsFromConfigErrors(t *testing.T) {
 				t.Fatalf("error %q does not contain %q", err, tt.wantErr)
 			}
 		})
+	}
+}
+
+// TestOptionsFromConfigServerAddrs: список адресов и tls.server_name
+// переносятся в параметры клиента; первичный адрес — первый в списке.
+func TestOptionsFromConfigServerAddrs(t *testing.T) {
+	cfg := minimalClientConfig()
+	cfg.Client.ServerAddrs = []string{"vpn2.example.com:443", "203.0.113.10:443"}
+	cfg.TLS = &config.TLSConfig{ServerName: "vpn.example.com"}
+
+	opts, err := OptionsFromConfig(cfg)
+	if err != nil {
+		t.Fatalf("OptionsFromConfig: %v", err)
+	}
+	want := []string{"vpn.example.com:443", "vpn2.example.com:443", "203.0.113.10:443"}
+	if !reflect.DeepEqual(opts.ServerAddrs, want) {
+		t.Fatalf("ServerAddrs = %v, want %v", opts.ServerAddrs, want)
+	}
+	if opts.ServerAddr != want[0] {
+		t.Fatalf("ServerAddr = %q, want primary %q", opts.ServerAddr, want[0])
+	}
+	if opts.ServerName != "vpn.example.com" {
+		t.Fatalf("ServerName = %q, want vpn.example.com", opts.ServerName)
+	}
+}
+
+// TestOptionsFromConfigOnlyServerAddrs: server_addr можно не задавать, если
+// есть server_addrs.
+func TestOptionsFromConfigOnlyServerAddrs(t *testing.T) {
+	cfg := minimalClientConfig()
+	cfg.Client.ServerAddr = ""
+	cfg.Client.ServerAddrs = []string{"vpn2.example.com:443"}
+
+	opts, err := OptionsFromConfig(cfg)
+	if err != nil {
+		t.Fatalf("OptionsFromConfig: %v", err)
+	}
+	if !reflect.DeepEqual(opts.ServerAddrs, []string{"vpn2.example.com:443"}) {
+		t.Fatalf("ServerAddrs = %v", opts.ServerAddrs)
 	}
 }

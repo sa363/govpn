@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -69,6 +70,11 @@ type ServerConfig struct {
 // ClientConfig holds client-specific settings.
 type ClientConfig struct {
 	ServerAddr string `yaml:"server_addr"`
+	// ServerAddrs — дополнительные адреса сервера (host:port) в порядке
+	// перебора: клиент пробует server_addr, затем элементы списка и
+	// подключается к первому доступному. Пусто — только server_addr.
+	// Старый бинарь этот ключ игнорирует (конфиг читается без KnownFields).
+	ServerAddrs []string `yaml:"server_addrs,omitempty"`
 	// Transport — режим соединения: "tcp", "quic" или "auto"
 	// (QUIC с автоматическим переключением на TCP). Пустое значение
 	// означает "auto".
@@ -111,6 +117,12 @@ type TLSConfig struct {
 	//   "/path"   — PEM-файл с корнями для проверки сервера.
 	// Клиентский сертификат (mTLS) отправляется во всех режимах.
 	ServerCA string `yaml:"server_ca,omitempty"`
+	// ServerName — явное имя для проверки серверного сертификата
+	// (hostname/SAN). Пусто — берётся hostname того адреса, с которым
+	// устанавливается соединение: резервные адреса могут быть под разными
+	// именами. Задаётся, когда сертификат выписан на другое имя (например,
+	// подключаемся по IP).
+	ServerName string `yaml:"server_name,omitempty"`
 }
 
 // DefaultALPN — протоколы ALPN по умолчанию. Снаружи handshake выглядит
@@ -134,6 +146,45 @@ func (c *Config) ClientFingerprint() string {
 		return ""
 	}
 	return c.TLS.Fingerprint
+}
+
+// ClientServerName возвращает явное имя для проверки серверного
+// сертификата (tls.server_name); пусто — имя берётся из адреса, с которым
+// устанавливается соединение.
+func (c *Config) ClientServerName() string {
+	if c == nil || c.TLS == nil {
+		return ""
+	}
+	return strings.TrimSpace(c.TLS.ServerName)
+}
+
+// ServerAddresses возвращает адреса сервера в порядке перебора:
+// server_addr первым, затем server_addrs. Пустые строки пропускаются,
+// дубликаты (без учёта регистра) отбрасываются с сохранением порядка —
+// клиент не должен дважды ждать один и тот же недоступный адрес.
+func (c *Config) ServerAddresses() []string {
+	if c == nil || c.Client == nil {
+		return nil
+	}
+
+	addrs := make([]string, 0, 1+len(c.Client.ServerAddrs))
+	seen := make(map[string]bool, 1+len(c.Client.ServerAddrs))
+	for _, addr := range append([]string{c.Client.ServerAddr}, c.Client.ServerAddrs...) {
+		addr = strings.TrimSpace(addr)
+		if addr == "" {
+			continue
+		}
+		key := strings.ToLower(addr)
+		if seen[key] {
+			continue
+		}
+		seen[key] = true
+		addrs = append(addrs, addr)
+	}
+	if len(addrs) == 0 {
+		return nil
+	}
+	return addrs
 }
 
 // TunnelConfig holds TUN/TAP interface settings.

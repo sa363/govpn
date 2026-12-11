@@ -265,7 +265,7 @@ func TestBlockIPv6UnknownLink(t *testing.T) {
 }
 
 // TestRemoveRoutes: снимает default-маршрут через туннель, блокировку IPv6
-// и host-маршрут к серверу (в порядке конфигурации).
+// и host-маршруты ко всем серверам (в порядке конфигурации).
 func TestRemoveRoutes(t *testing.T) {
 	m := &netlinkMock{
 		links: map[int]netlink.Link{
@@ -282,15 +282,15 @@ func TestRemoveRoutes(t *testing.T) {
 	m.install(t)
 
 	cfg := &InterfaceConfig{
-		Routes:     []Route{{Destination: "0.0.0.0/0"}},
-		BlockIPv6:  true,
-		ServerHost: "203.0.113.9",
+		Routes:      []Route{{Destination: "0.0.0.0/0"}},
+		BlockIPv6:   true,
+		ServerHosts: []string{"203.0.113.9", "198.51.100.7"},
 	}
 	if err := RemoveRoutes("tun0", cfg); err != nil {
 		t.Fatalf("RemoveRoutes: %v", err)
 	}
-	if len(m.dels) != 3 {
-		t.Fatalf("route delete calls = %d, want 3", len(m.dels))
+	if len(m.dels) != 4 {
+		t.Fatalf("route delete calls = %d, want 4 (default, ::/0, two hosts)", len(m.dels))
 	}
 
 	// 1. Default-маршрут через туннель (без шлюза — scope LINK).
@@ -308,13 +308,15 @@ func TestRemoveRoutes(t *testing.T) {
 		t.Fatalf("del[1] = dst %v link %d, want ::/0 via tun0", d1.Dst, d1.LinkIndex)
 	}
 
-	// 3. Host-маршрут к серверу через физический интерфейс.
-	d2 := m.dels[2]
-	if d2.Dst == nil || d2.Dst.IP.String() != "203.0.113.9" || d2.LinkIndex != 1 {
-		t.Fatalf("del[2] = dst %v link %d, want 203.0.113.9/32 via eth0", d2.Dst, d2.LinkIndex)
-	}
-	if d2.Gw == nil || d2.Gw.String() != "192.168.1.1" {
-		t.Fatalf("del[2] gw = %v, want 192.168.1.1", d2.Gw)
+	// 3-4. Host-маршруты ко всем серверам через физический интерфейс.
+	for i, wantHost := range cfg.ServerHosts {
+		d := m.dels[2+i]
+		if d.Dst == nil || d.Dst.IP.String() != wantHost || d.LinkIndex != 1 {
+			t.Fatalf("del[%d] = dst %v link %d, want %s/32 via eth0", 2+i, d.Dst, d.LinkIndex, wantHost)
+		}
+		if d.Gw == nil || d.Gw.String() != "192.168.1.1" {
+			t.Fatalf("del[%d] gw = %v, want 192.168.1.1", 2+i, d.Gw)
+		}
 	}
 }
 
@@ -336,9 +338,9 @@ func TestRemoveRoutesIdempotent(t *testing.T) {
 	m.install(t)
 
 	cfg := &InterfaceConfig{
-		Routes:     []Route{{Destination: "0.0.0.0/0"}},
-		BlockIPv6:  true,
-		ServerHost: "203.0.113.9",
+		Routes:      []Route{{Destination: "0.0.0.0/0"}},
+		BlockIPv6:   true,
+		ServerHosts: []string{"203.0.113.9"},
 	}
 	if err := RemoveRoutes("tun0", cfg); err != nil {
 		t.Fatalf("RemoveRoutes should ignore missing routes, got %v", err)

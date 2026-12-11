@@ -177,38 +177,59 @@ func TestOptionsBlockIPv6Explicit(t *testing.T) {
 	}
 }
 
-// TestResolveServerHost: извлечение IP-адреса сервера (IPv4 или IPv6) для
-// исключения из туннеля. Hostname не тестируется (требует DNS).
-func TestResolveServerHost(t *testing.T) {
-	tests := []struct {
-		name    string
-		in      string
-		want    string
-		wantErr bool
-	}{
-		{name: "host:port", in: "10.0.0.1:443", want: "10.0.0.1"},
-		{name: "bare ip", in: "10.0.0.1", want: "10.0.0.1"},
-		{name: "ipv6 host:port", in: "[::1]:443", want: "::1"},
-		{name: "bare ipv6", in: "2a0d:6c2:16::11c", want: "2a0d:6c2:16::11c"},
-		{name: "empty", in: "", wantErr: true},
-	}
-	for _, tt := range tests {
-		t.Run(tt.name, func(t *testing.T) {
-			got, err := resolveServerHost(tt.in)
-			if tt.wantErr {
-				if err == nil {
-					t.Fatalf("resolveServerHost(%q): expected error, got %q", tt.in, got)
-				}
-				return
+// TestResolveServerHosts: IP-адреса для исключения из туннеля — литералы и
+// hostname, без дубликатов, с учётом ip_family. Hostname проверяется на
+// localhost (резолвится локально, без DNS).
+func TestResolveServerHosts(t *testing.T) {
+	t.Run("literals and dedupe", func(t *testing.T) {
+		hosts, errs := resolveServerHosts([]string{
+			"10.0.0.1:443", "[::1]:443", "10.0.0.1:8443",
+		}, "auto")
+		if len(errs) != 0 {
+			t.Fatalf("unexpected errors: %v", errs)
+		}
+		want := []string{"10.0.0.1", "::1"}
+		if !reflect.DeepEqual(hosts, want) {
+			t.Fatalf("hosts = %v, want %v (dedupe by IP)", hosts, want)
+		}
+	})
+
+	t.Run("family filter", func(t *testing.T) {
+		hosts, errs := resolveServerHosts([]string{"10.0.0.1:443"}, "ipv4")
+		if len(errs) != 0 || !reflect.DeepEqual(hosts, []string{"10.0.0.1"}) {
+			t.Fatalf("ipv4: hosts = %v, errs = %v", hosts, errs)
+		}
+		hosts, errs = resolveServerHosts([]string{"[::1]:443"}, "ipv6")
+		if len(errs) != 0 || !reflect.DeepEqual(hosts, []string{"::1"}) {
+			t.Fatalf("ipv6: hosts = %v, errs = %v", hosts, errs)
+		}
+	})
+
+	t.Run("mismatched family", func(t *testing.T) {
+		hosts, errs := resolveServerHosts([]string{"10.0.0.1:443"}, "ipv6")
+		if len(hosts) != 0 || len(errs) != 1 {
+			t.Fatalf("hosts = %v, errs = %v, want one error", hosts, errs)
+		}
+	})
+
+	t.Run("hostname", func(t *testing.T) {
+		hosts, errs := resolveServerHosts([]string{"localhost:443"}, "auto")
+		if len(errs) != 0 || len(hosts) == 0 {
+			t.Fatalf("hosts = %v, errs = %v", hosts, errs)
+		}
+		for _, h := range hosts {
+			if ip := net.ParseIP(h); ip == nil || !ip.IsLoopback() {
+				t.Fatalf("hostname resolved to %q, want a loopback IP", h)
 			}
-			if err != nil {
-				t.Fatalf("resolveServerHost(%q): unexpected error: %v", tt.in, err)
-			}
-			if got != tt.want {
-				t.Fatalf("resolveServerHost(%q) = %q, want %q", tt.in, got, tt.want)
-			}
-		})
-	}
+		}
+	})
+
+	t.Run("bad entries do not block others", func(t *testing.T) {
+		hosts, errs := resolveServerHosts([]string{"10.0.0.1:443", ""}, "auto")
+		if !reflect.DeepEqual(hosts, []string{"10.0.0.1"}) || len(errs) != 1 {
+			t.Fatalf("hosts = %v, errs = %v", hosts, errs)
+		}
+	})
 }
 
 // TestNewClientRejectsUnknownTransport: неизвестный транспорт отклоняется.

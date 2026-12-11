@@ -38,8 +38,13 @@ var packetPool = sync.Pool{
 
 // Options содержит параметры VPN-клиента.
 type Options struct {
-	// ServerAddr — адрес сервера вида "host:port".
+	// ServerAddr — первичный адрес сервера вида "host:port". Используется,
+	// если ServerAddrs пуст (совместимость с прежним API и тестами).
 	ServerAddr string
+	// ServerAddrs — все адреса сервера в порядке перебора (включая
+	// первичный): клиент пробует их по очереди при каждом подключении и
+	// останавливается на первом доступном. Пусто — только ServerAddr.
+	ServerAddrs []string
 	// MTU — максимальный размер кадра.
 	MTU int
 	// LocalAddr — локальный адрес с маской, например "10.0.0.2/24".
@@ -82,6 +87,11 @@ type Options struct {
 	// ServerCA — способ проверки серверного сертификата: "" — pinned по
 	// ca_file, "system" — системные корни, иначе путь к PEM.
 	ServerCA string
+	// ServerName — имя для проверки серверного сертификата (tls.server_name).
+	// Пусто — hostname того адреса, с которым устанавливается соединение:
+	// резервные адреса могут быть под разными именами. Задаётся, когда
+	// сертификат выписан на другое имя (например, подключение по IP).
+	ServerName string
 	// IPFamily — "auto" (по умолчанию), "ipv4" или "ipv6": какое семейство
 	// адресов использовать для подключения к серверу.
 	IPFamily string
@@ -101,6 +111,18 @@ type Options struct {
 	// реальные netsh/netlink) и нестандартным платформам. nil — используются
 	// штатные реализации из пакета tunnel.
 	NetworkOps *NetworkOps
+}
+
+// addresses возвращает адреса сервера в порядке перебора: ServerAddrs,
+// а если он пуст — единственный ServerAddr.
+func (o Options) addresses() []string {
+	if len(o.ServerAddrs) > 0 {
+		return o.ServerAddrs
+	}
+	if o.ServerAddr != "" {
+		return []string{o.ServerAddr}
+	}
+	return nil
 }
 
 // NetworkOps — набор операций с сетевой конфигурацией интерфейса,
@@ -168,9 +190,15 @@ type Client struct {
 	setIfaceAddr  func(name, addr string) error
 	setIfaceAddr6 func(name, addr string) error
 
-	// serverHost — IPv4-адрес VPN-сервера (endpoint), вычисленный в setupTUN
-	// и используемый при восстановлении маршрутов интерфейса.
-	serverHost string
+	// serverHosts — IP-адреса всех настроенных серверов, вычисленные в
+	// setupTUN и исключаемые из туннеля хост-маршрутами. Исключать нужно
+	// все: при переключении на резервный адрес его трафик иначе уйдёт в
+	// туннель (route loop).
+	serverHosts []string
+
+	// serverAddr — адрес, к которому установлено (или последним
+	// устанавливалось) соединение; показывается tray.
+	serverAddr string
 
 	// reapplyRoutes восстанавливает маршруты интерфейса после смены адреса
 	// (applyAssignedIP): на Windows netsh set address пересоздаёт
@@ -212,8 +240,14 @@ func New(tlsConfig *tls.Config, opts Options, log *slog.Logger) (*Client, error)
 	if tlsConfig == nil {
 		return nil, errors.New("client: TLS config is nil")
 	}
-	if opts.ServerAddr == "" {
-		return nil, errors.New("client: server address is required")
+	addrs := opts.addresses()
+	if len(addrs) == 0 {
+		return nil, errors.New("client: at least one server address is required")
+	}
+	for _, addr := range addrs {
+		if _, _, err := net.SplitHostPort(addr); err != nil {
+			return nil, fmt.Errorf("client: invalid server address %q: %w", addr, err)
+		}
 	}
 	if opts.LocalAddr == "" {
 		return nil, errors.New("client: local address is required")
@@ -273,10 +307,15 @@ func OptionsFromConfig(cfg *config.Config) (Options, error) {
 		return opts, errors.New("config must define a client section")
 	}
 
-	opts.ServerAddr = cfg.Client.ServerAddr
-	if opts.ServerAddr == "" {
-		return opts, errors.New("server_addr is required")
+	// Адреса сервера в порядке перебора: server_addr, затем server_addrs
+	// (см. config.ServerAddresses). Первый — первичный (совместимость с
+	// прежним Options.ServerAddr).
+	opts.ServerAddrs = cfg.ServerAddresses()
+	if len(opts.ServerAddrs) == 0 {
+		return opts, errors.New("server_addr or server_addrs is required")
 	}
+	opts.ServerAddr = opts.ServerAddrs[0]
+	opts.ServerName = cfg.ClientServerName()
 
 	opts.MTU = cfg.Client.MTU
 	if opts.MTU <= 0 {
@@ -577,8 +616,15 @@ func (c *Client) Status() StatusSnapshot {
 		Connected: c.conn != nil,
 		Paused:    c.paused,
 		Transport: c.lastTransport,
-		Server:    c.opts.ServerAddr,
+		Server:    c.serverAddr,
 		Since:     c.connectedAt,
+	}
+	if s.Server == "" {
+		// Ещё не подключались: показываем первичный адрес, чтобы tray
+		// отображал, куда клиент будет подключаться.
+		if addrs := c.opts.addresses(); len(addrs) > 0 {
+			s.Server = addrs[0]
+		}
 	}
 	if c.lastErr != nil {
 		s.LastError = c.lastErr.Error()
@@ -687,9 +733,10 @@ func (c *Client) runOnce(ctx context.Context) error {
 	c.connectedAt = time.Now()
 	c.lastTransport = transportName
 	c.lastErr = nil
+	server := c.serverAddr
 	c.mu.Unlock()
 
-	c.log.Info("connected", "server", c.opts.ServerAddr, "transport", transportName)
+	c.log.Info("connected", "server", server, "transport", transportName)
 
 	stopKeepAlive, err := pc.StartKeepAliveLoop()
 	if err == nil {
@@ -715,30 +762,14 @@ func (c *Client) runOnce(ctx context.Context) error {
 	return recvErr
 }
 
-// dial устанавливает транспортное соединение согласно opts.Transport:
-//   - "tcp"  — TLS-over-TCP;
-//   - "quic" — QUIC поверх UDP;
-//   - "auto" — QUIC-first; при ошибке установления соединения
-//     автоматически переключается на TCP.
-//
-// Возвращает соединение и имя использованного транспорта.
+// dial устанавливает транспортное соединение с первым доступным сервером:
+// адреса перебираются в порядке Options.addresses(), внутри адреса —
+// выбранный транспорт (для "auto": QUIC, затем TCP). Возвращает соединение
+// и имя использованного транспорта.
 func (c *Client) dial(ctx context.Context) (net.Conn, string, error) {
 	timeout := c.opts.DialTimeout
 	if timeout <= 0 {
 		timeout = 10 * time.Second
-	}
-
-	// При наличии хранилища пересобираем конфиг на каждый dial:
-	// после обновления сертификатов (ApplyBundle) новое соединение
-	// сразу использует свежие сертификаты и CA.
-	tlsConfig := c.tlsConfig
-	if c.opts.CertStore != nil {
-		cfg, err := vtls.ClientTLSConfigWithOptions(c.opts.CertStore, serverHost(c.opts.ServerAddr),
-			c.opts.ALPN, vtls.ClientVerifyOptions{ServerCA: c.opts.ServerCA})
-		if err != nil {
-			return nil, "", err
-		}
-		tlsConfig = cfg
 	}
 
 	// tls.fingerprint (uTLS) применяется только к TCP-диалу: QUIC Initial
@@ -746,13 +777,63 @@ func (c *Client) dial(ctx context.Context) (net.Conn, string, error) {
 	// отпечаток используется при fallback на TCP.
 	useFingerprint := c.opts.Fingerprint != ""
 
+	addrs := c.opts.addresses()
+	errs := make([]error, 0, len(addrs))
+	for _, addr := range addrs {
+		conn, transportName, err := c.dialAddr(ctx, addr, timeout, useFingerprint)
+		if err != nil {
+			c.log.Debug("server address unavailable", "addr", addr, "error", err)
+			errs = append(errs, err)
+			continue
+		}
+		c.mu.Lock()
+		c.serverAddr = addr
+		c.mu.Unlock()
+		return conn, transportName, nil
+	}
+
+	if len(errs) == 1 {
+		return nil, "", errs[0]
+	}
+	return nil, "", fmt.Errorf("no server address is reachable (%d tried): %w", len(errs), errors.Join(errs...))
+}
+
+// dialAddr устанавливает соединение с одним адресом сервера.
+func (c *Client) dialAddr(ctx context.Context, addr string, timeout time.Duration, useFingerprint bool) (net.Conn, string, error) {
+	// Имя для проверки серверного сертификата: явное tls.server_name либо
+	// hostname адреса — резервные адреса могут быть под разными именами.
+	name := c.opts.ServerName
+	if name == "" {
+		name = serverHost(addr)
+	}
+
+	// При наличии хранилища пересобираем конфиг на каждый dial: после
+	// обновления сертификатов (ApplyBundle) новое соединение сразу
+	// использует свежие сертификаты и CA.
+	tlsConfig := c.tlsConfig
+	if c.opts.CertStore != nil {
+		cfg, err := vtls.ClientTLSConfigWithOptions(c.opts.CertStore, name,
+			c.opts.ALPN, vtls.ClientVerifyOptions{ServerCA: c.opts.ServerCA})
+		if err != nil {
+			return nil, "", fmt.Errorf("%s: %w", addr, err)
+		}
+		tlsConfig = cfg
+	} else {
+		// Статический конфиг: подставляем имя адреса копией конфига. Для
+		// server_ca system/PEM это меняет проверку hostname; в pinned-режиме
+		// имя зафиксировано при сборке конфига (в cmd/client CertStore есть
+		// всегда, поэтому там это ограничение не действует).
+		tlsConfig = tlsConfig.Clone()
+		tlsConfig.ServerName = name
+	}
+
 	// ip_family: явно выбранное семейство адресов. Нужно, когда один из
 	// путей сломан/перехвачен (например, IPv4 до сервера не проходит):
 	// клиент не будет молча уходить на него с непонятной ошибкой.
-	dialAddr := c.opts.ServerAddr
+	dialAddr := addr
 	if c.opts.IPFamily != "" && c.opts.IPFamily != "auto" {
 		var derr error
-		dialAddr, derr = dialAddrForFamily(c.opts.ServerAddr, c.opts.IPFamily)
+		dialAddr, derr = dialAddrForFamily(addr, c.opts.IPFamily)
 		if derr != nil {
 			return nil, "", derr
 		}
@@ -769,14 +850,14 @@ func (c *Client) dial(ctx context.Context) (net.Conn, string, error) {
 	case "quic":
 		conn, err := transport.DialQUIC(ctx, dialAddr, tlsConfig, timeout)
 		if err != nil {
-			return nil, "", fmt.Errorf("quic dial %s: %w", c.opts.ServerAddr, err)
+			return nil, "", fmt.Errorf("quic dial %s: %w", addr, err)
 		}
 		return conn, "quic", nil
 
 	case "tcp":
 		conn, err := dialTCP()
 		if err != nil {
-			return nil, "", fmt.Errorf("tcp dial %s: %w", c.opts.ServerAddr, err)
+			return nil, "", fmt.Errorf("tcp dial %s: %w", addr, err)
 		}
 		return conn, "tcp", nil
 
@@ -791,13 +872,13 @@ func (c *Client) dial(ctx context.Context) (net.Conn, string, error) {
 		}
 		if useFingerprint {
 			c.log.Info("QUIC dial failed, falling back to TCP with uTLS fingerprint",
-				"fingerprint", c.opts.Fingerprint, "error", err)
+				"addr", addr, "fingerprint", c.opts.Fingerprint, "error", err)
 		} else {
-			c.log.Warn("QUIC dial failed, falling back to TCP", "error", err)
+			c.log.Warn("QUIC dial failed, falling back to TCP", "addr", addr, "error", err)
 		}
 		conn, err = dialTCP()
 		if err != nil {
-			return nil, "", fmt.Errorf("dial %s: %w", c.opts.ServerAddr, err)
+			return nil, "", fmt.Errorf("dial %s: %w", addr, err)
 		}
 		return conn, "tcp", nil
 	}
@@ -1026,17 +1107,22 @@ func (c *Client) setupTUN() (tunnel.Tunnel, error) {
 		return nil, fmt.Errorf("create TUN: %w", err)
 	}
 
-	// Адрес VPN-сервера исключается из туннеля хост-маршрутом через
-	// физический шлюз. Без этого default-маршрут через туннель «съедает»
-	// трафик к самому серверу и соединение падает (route loop).
-	serverHost, err := resolveServerHost(c.opts.ServerAddr)
-	if err != nil {
-		c.log.Warn("cannot exclude server addr from tunnel; connection may break",
-			"server", c.opts.ServerAddr, "error", err)
+	// Адреса всех настроенных серверов исключаются из туннеля
+	// хост-маршрутами через физический шлюз. Без этого default-маршрут
+	// через туннель «съедает» трафик к самому серверу и соединение падает
+	// (route loop); исключать нужно все адреса — при переключении на
+	// резервный его трафик иначе уйдёт в туннель.
+	serverHosts, resolveErrs := resolveServerHosts(c.opts.addresses(), c.opts.IPFamily)
+	for _, rerr := range resolveErrs {
+		c.log.Warn("cannot exclude server addr from tunnel; connection may break", "error", rerr)
 	}
 	// Сохраняем для восстановления маршрутов после смены адреса
-	// (ReapplyRoutes при MsgAssignIP).
-	c.serverHost = serverHost
+	// (ReapplyRoutes при MsgAssignIP). Запись под мьютексом: серверные
+	// адреса читает interfaceConfig, которую IPC-обработчик вызывает из
+	// SetPaused параллельно с созданием адаптера.
+	c.mu.Lock()
+	c.serverHosts = serverHosts
+	c.mu.Unlock()
 
 	if err := tunnel.ConfigureInterface(tun.Name(), c.interfaceConfig(c.opts.LocalAddr, "")); err != nil {
 		_ = tun.Close()
@@ -1063,12 +1149,12 @@ func (c *Client) setupTUN() (tunnel.Tunnel, error) {
 // идти через VPN, а не мимо него.
 func (c *Client) interfaceConfig(addr, addr6 string) *tunnel.InterfaceConfig {
 	cfg := &tunnel.InterfaceConfig{
-		Address:    addr,
-		Address6:   addr6,
-		MTU:        c.opts.MTU,
-		Routes:     c.opts.Routes,
-		ServerHost: c.serverHost,
-		BlockIPv6:  c.opts.BlockIPv6,
+		Address:     addr,
+		Address6:    addr6,
+		MTU:         c.opts.MTU,
+		Routes:      c.opts.Routes,
+		ServerHosts: c.serverHosts,
+		BlockIPv6:   c.opts.BlockIPv6,
 	}
 	if addr6 != "" && c.opts.FullTunnel {
 		cfg.BlockIPv6 = true
@@ -1076,38 +1162,65 @@ func (c *Client) interfaceConfig(addr, addr6 string) *tunnel.InterfaceConfig {
 	return cfg
 }
 
-// resolveServerHost возвращает IP-адрес VPN-сервера для исключения из
-// туннеля. Принимает "host:port" или голый адрес; hostname разрешается
-// через DNS (предпочтение IPv4, иначе IPv6). Поддерживаются оба семейства:
-// при IPv6-транспорте и маршруте ::/0 в туннель хост-маршрут /128
-// обязателен, иначе соединение с сервером уйдёт в туннель (route loop).
-func resolveServerHost(addr string) (string, error) {
-	host := addr
-	if h, _, err := net.SplitHostPort(addr); err == nil {
-		host = h
-	}
-	if ip := net.ParseIP(host); ip != nil {
-		return ip.String(), nil
-	}
-	ips, err := net.LookupIP(host)
-	if err != nil {
-		return "", fmt.Errorf("resolve server host %q: %w", host, err)
-	}
-	var v6 string
-	for _, ip := range ips {
-		if v4 := ip.To4(); v4 != nil {
-			return v4.String(), nil
+// resolveServerHosts возвращает IP-адреса всех адресов сервера для
+// исключения из туннеля: для литерала — сам IP, для hostname — все A/AAAA
+// (с учётом ip_family), без дубликатов. Поддерживаются оба семейства: при
+// IPv6-транспорте и маршруте ::/0 в туннель хост-маршрут /128 обязателен,
+// иначе соединение с сервером уйдёт в туннель (route loop).
+//
+// Ошибки резолва возвращаются отдельно и не мешают остальным адресам:
+// недоступное имя — не повод не настраивать маршруты для рабочих.
+func resolveServerHosts(addrs []string, ipFamily string) (hosts []string, errs []error) {
+	seen := make(map[string]bool, len(addrs))
+	add := func(ip net.IP) {
+		s := ip.String()
+		if !seen[s] {
+			seen[s] = true
+			hosts = append(hosts, s)
 		}
-		if v6 == "" {
-			if v := ip.To16(); v != nil {
-				v6 = v.String()
+	}
+
+	for _, addr := range addrs {
+		host := addr
+		if h, _, err := net.SplitHostPort(addr); err == nil {
+			host = h
+		}
+
+		if ip := net.ParseIP(host); ip != nil {
+			if ipFamily != "" && ipFamily != "auto" && (ip.To4() == nil) != (ipFamily == "ipv6") {
+				errs = append(errs, fmt.Errorf("server address %s does not match ip_family %s", addr, ipFamily))
+				continue
 			}
+			add(ip)
+			continue
+		}
+
+		ips, err := net.LookupIP(host)
+		if err != nil {
+			errs = append(errs, fmt.Errorf("resolve server host %q: %w", host, err))
+			continue
+		}
+		found := false
+		for _, ip := range ips {
+			isV4 := ip.To4() != nil
+			switch ipFamily {
+			case "ipv4":
+				if !isV4 {
+					continue
+				}
+			case "ipv6":
+				if isV4 {
+					continue
+				}
+			}
+			add(ip)
+			found = true
+		}
+		if !found {
+			errs = append(errs, fmt.Errorf("resolve server host %q: no %s addresses", host, ipFamily))
 		}
 	}
-	if v6 != "" {
-		return v6, nil
-	}
-	return "", fmt.Errorf("resolve server host %q: no IP addresses", host)
+	return hosts, errs
 }
 
 // hasDefaultRoute возвращает true, если маршруты содержат маршрут

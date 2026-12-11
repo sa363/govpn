@@ -14,6 +14,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"strings"
 	"sync"
 	"testing"
 	"time"
@@ -322,6 +323,113 @@ func runPacketFlow(t *testing.T, srvTransport, cliTransport string) {
 	cancel()
 	if err := <-runDone; err != nil {
 		t.Fatalf("client run: %v", err)
+	}
+}
+
+// TestClientFailsOverToSecondServer проверяет перебор адресов: первый
+// недоступен, клиент подключается ко второму из списка и обменивается
+// пакетами; статус показывает фактически используемый адрес.
+func TestClientFailsOverToSecondServer(t *testing.T) {
+	_, caFile, srvCert, srvKey, cliCert, cliKey := testPKI(t)
+	_, route, srvTUN, addr := startTestServer(t, caFile, srvCert, srvKey, 10, "tcp")
+
+	clientTLS, err := vtls.NewClientTLSConfig(cliCert, cliKey, caFile, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("client TLS config: %v", err)
+	}
+
+	cliTUN := newMockTUN("tun0", 1400)
+	c, err := client.New(clientTLS, client.Options{
+		ServerAddrs: []string{"127.0.0.1:1", addr},
+		LocalAddr:   "10.0.0.2/24",
+		RemoteAddr:  "10.0.0.1",
+		MTU:         1400,
+		Transport:   "tcp",
+		DialTimeout: 2 * time.Second,
+		TUNFactory:  func() (tunnel.Tunnel, error) { return cliTUN, nil },
+	}, discardingLogger())
+	if err != nil {
+		t.Fatalf("create client: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- c.Run(ctx) }()
+
+	waitForClient(t, route, 1)
+
+	if got := c.Status().Server; got != addr {
+		t.Fatalf("status server = %q, want the reachable address %q", got, addr)
+	}
+
+	// Обмен пакетами в обе стороны — соединение действительно работает.
+	payload := []byte("failover-ping")
+	pktToServer := ipv4Packet("10.0.0.2", "8.8.8.8", 1, payload)
+	cliTUN.inject(pktToServer)
+	got := drainWithTimeout(t, srvTUN, 5*time.Second)
+	if !bytes.Equal(got, pktToServer) {
+		t.Fatalf("server TUN got %d bytes, want %d", len(got), len(pktToServer))
+	}
+
+	pktToClient := ipv4Packet("8.8.8.8", "10.0.0.2", 1, []byte("failover-reply"))
+	srvTUN.inject(pktToClient)
+	got = drainWithTimeout(t, cliTUN, 5*time.Second)
+	if !bytes.Equal(got, pktToClient) {
+		t.Fatalf("client TUN got %d bytes, want %d", len(got), len(pktToClient))
+	}
+
+	cancel()
+	if err := <-runDone; err != nil {
+		t.Fatalf("client run: %v", err)
+	}
+}
+
+// TestClientAllServersUnreachable: если недоступны все адреса, клиент не
+// завершается, а повторяет попытки; ошибка перечисляет оба адреса.
+func TestClientAllServersUnreachable(t *testing.T) {
+	_, caFile, _, _, cliCert, cliKey := testPKI(t)
+
+	clientTLS, err := vtls.NewClientTLSConfig(cliCert, cliKey, caFile, "127.0.0.1")
+	if err != nil {
+		t.Fatalf("client TLS config: %v", err)
+	}
+
+	cliTUN := newMockTUN("tun0", 1400)
+	c, err := client.New(clientTLS, client.Options{
+		ServerAddrs:       []string{"127.0.0.1:1", "127.0.0.1:2"},
+		LocalAddr:         "10.0.0.2/24",
+		RemoteAddr:        "10.0.0.1",
+		MTU:               1400,
+		Transport:         "tcp",
+		DialTimeout:       time.Second,
+		ReconnectInterval: 100 * time.Millisecond,
+		TUNFactory:        func() (tunnel.Tunnel, error) { return cliTUN, nil },
+	}, discardingLogger())
+	if err != nil {
+		t.Fatalf("create client: %v", err)
+	}
+
+	ctx, cancel := context.WithCancel(context.Background())
+	runDone := make(chan error, 1)
+	go func() { runDone <- c.Run(ctx) }()
+	defer func() {
+		cancel()
+		if err := <-runDone; err != nil {
+			t.Errorf("client run: %v", err)
+		}
+	}()
+
+	// Ждём ошибку, в которой перечислены оба адреса.
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		lastErr := c.Status().LastError
+		if strings.Contains(lastErr, "127.0.0.1:1") && strings.Contains(lastErr, "127.0.0.1:2") {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("last error does not mention both addresses: %q", lastErr)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 }
 
