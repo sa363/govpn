@@ -44,6 +44,24 @@ func Listen(socketPath string) (net.Listener, error) {
 	})
 }
 
+// ServiceSDDL — ACL канала, который создаёт служба Windows (LocalSystem):
+// полный доступ у SYSTEM и администраторов, чтение и запись — у всех
+// интерактивных пользователей. Службу запускает SCM, а командует ею
+// vpn-tray обычного (не повышенного) пользователя, поэтому ACL текущего
+// пользователя (sddlForCurrentUser) ей не подходит: под LocalSystem он
+// ограничивал бы канал SYSTEM и администраторами.
+//
+// IU (Interactive) — пользователи локальных и RDP-сеансов; сетевые сеансы
+// (например, PowerShell Remoting) в него не входят.
+const ServiceSDDL = "D:P(A;;GA;;;SY)(A;;GA;;;BA)(A;;GRGW;;;IU)"
+
+// ListenService создаёт named pipe listener с ACL службы (ServiceSDDL).
+func ListenService(socketPath string) (net.Listener, error) {
+	return winio.ListenPipe(socketPath, &winio.PipeConfig{
+		SecurityDescriptor: ServiceSDDL,
+	})
+}
+
 // Dial подключается к named pipe демона. DialPipeContext сам повторяет
 // попытку каждые 10 мс до дедлайна контекста — удобно, когда демон
 // только запускается tray-процессом.
