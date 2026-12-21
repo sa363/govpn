@@ -3,13 +3,14 @@
 #   helm upgrade --install govpn deploy/helm/govpn-server -n default \
 #     --reset-values -f deploy/helm/govpn-server/values.vdska.yaml
 #
-# Предварительно: образ govpn-server импортирован в containerd k3s,
-# Secret govpn-pki создан, 443-листенер main-gateway переведён в
-# passthrough (см. README.md чарта).
+# Предварительно: Secret govpn-pki создан, 443-листенер main-gateway
+# переведён в passthrough (см. README.md чарта). Образ узел скачивает сам
+# из GHCR — релизный workflow публикует его на каждый тег, импорт в
+# containerd не нужен.
 
 image:
-  repository: govpn-server
-  tag: "1.0.0"
+  repository: ghcr.io/sa363/govpn-server
+  tag: "1.1.0"
   pullPolicy: IfNotPresent
 
 # VPN должен работать на узле с внешним интерфейсом ens18 (vdska).

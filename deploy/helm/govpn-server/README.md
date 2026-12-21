@@ -60,6 +60,9 @@ docker save govpn-server:1.0.0 | k3s ctr images import -
 `image.pullPolicy: IfNotPresent` — после пересборки обновите тег (например
 `1.0.1`), иначе kubelet возьмёт старый образ.
 
+Для стенда vdska образ берётся готовый из GHCR (`ghcr.io/sa363/govpn-server:<версия>`,
+публикуется релизным workflow) — импорт не нужен, достаточно обновить тег.
+
 ## Установка
 
 ```bash
