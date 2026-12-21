@@ -261,6 +261,23 @@ type VersionRange struct{ Min, Max uint16 }          // 0 — значение �
 func ParseTLSVersion(s string) (uint16, error)       // "1.0"–"1.3" (или "TLS1.x"); "" → 0
 func ParseVersionRange(minStr, maxStr string) (VersionRange, error) // валидация непустого диапазона
 
+// Обмен ключами (tls.key_exchange).
+type KeyExchange string
+const (
+    KeyExchangeHybrid    KeyExchange = "hybrid"    // X25519MLKEM768 (RFC 10024) + классика; по умолчанию
+    KeyExchangeClassical KeyExchange = "classical" // только классические группы, без ML-KEM
+)
+func ParseKeyExchange(s string, vr VersionRange) (KeyExchange, error) // "" → hybrid; неизвестное — ошибка
+
+// Конфиги с ALPN и режимом обмена ключами.
+func NewServerConfigALPN(certFile, keyFile, caFile, crlFile string, alpn []string, kex KeyExchange, vr ...VersionRange) (*tls.Config, *CertStore, error)
+type ClientVerifyOptions struct {
+    ServerCA    string      // "" pinned | "system" | путь к PEM
+    KeyExchange KeyExchange // "" → KeyExchangeHybrid
+}
+func NewClientConfigWithOptions(certFile, keyFile, caFile, serverName string, alpn []string, verify ClientVerifyOptions, vr ...VersionRange) (*tls.Config, *CertStore, error)
+func ClientTLSConfigWithOptions(store *CertStore, serverName string, alpn []string, verify ClientVerifyOptions, vr ...VersionRange) (*tls.Config, error)
+
 type CertStore struct{ ... }
 func NewCertStore(certFile, keyFile, caFile, crlFile string) (*CertStore, error)
 func (s *CertStore) Reload() error                          // перечитать всё с диска
@@ -285,6 +302,11 @@ func Revoke(crl *CRL, serial *big.Int)
 каждый handshake), а `ClientTLSConfig` — `VerifyPeerCertificate` по
 текущему CA хранилища: после смены `ca.crt` обе стороны доверяют новому CA
 без перезапуска.
+
+Набор групп обмена ключами (`CurvePreferences`) каждый конфиг задаёт явно:
+`hybrid` — `X25519MLKEM768, X25519, P-256`, `classical` — `X25519, P-256`.
+Порядок списка `crypto/tls` игнорирует. Сборщики без параметра `kex`
+(`NewServerConfig`, `ClientTLSConfig`, статические) используют `hybrid`.
 
 ## Пакет `internal/server`
 
@@ -342,6 +364,7 @@ type Options struct {
     ALPN              []string        // tls.alpn
     Fingerprint       string          // uTLS ClientHello (только TCP)
     ServerCA          string          // "" pinned | "system" | путь к PEM
+    KeyExchange       string          // tls.key_exchange: "" | "hybrid" | "classical"
     ServerName        string          // tls.server_name; пусто → hostname адреса
     IPFamily          string          // "auto" | "ipv4" | "ipv6"
     StartPaused       bool            // старт в ожидании: Run не подключается и не создаёт TUN
@@ -511,11 +534,21 @@ func ListenTCP(addr string, tlsConfig *tls.Config) (Listener, error)
 func ListenQUIC(addr string, tlsConfig *tls.Config) (Listener, error)
 func DialTCP(addr string, tlsConfig *tls.Config, timeout time.Duration) (net.Conn, error)
 func DialQUIC(ctx context.Context, addr string, tlsConfig *tls.Config, timeout time.Duration) (net.Conn, error)
+func DialTCPFingerprint(addr string, tlsConfig *tls.Config, timeout time.Duration, fingerprint string) (net.Conn, error) // ClientHello браузера (uTLS): chrome | firefox | safari | random
+func NegotiatedGroup(conn net.Conn) (tls.CurveID, bool) // согласованный обмен ключами — для лога
 ```
 
 Для QUIC сервер видит поток только после первого STREAM-фрейма: вызывающий
 код обязан сразу после `DialQUIC` отправить кадр (например,
 `ProtocolConn.SendKeepAlive`), иначе `AcceptStream` на сервере заблокирован.
+
+`DialTCPFingerprint` берёт обмен ключами из `tlsConfig.CurvePreferences`: в
+`hybrid` пресет используется как есть (chrome шлёт долю X25519MLKEM768, у
+firefox и safari пресеты старые — без неё), в `classical` постквантовые
+группы убираются из пресета. Для `random` веса пресета подобраны так, чтобы
+ClientHello всегда содержал TLS 1.3 и не заявлял ML-KEM без key share. После
+handshake проверяется `tlsConfig.MinVersion`: uTLS подменяет его минимумом
+пресета.
 
 ## Пакет `internal/config`
 
@@ -542,6 +575,7 @@ type ClientConfig struct {
 }
 func (c *Config) ServerAddresses() []string // server_addr + server_addrs: trim, пропуск пустых, дедуп
 func (c *Config) ClientServerName() string  // tls.server_name ("" — имя из адреса)
+func (c *Config) TLSKeyExchange() string    // tls.key_exchange ("" — hybrid)
 type NetworkConfig struct {
     Subnet, Gateway string
     DNSServers      []string

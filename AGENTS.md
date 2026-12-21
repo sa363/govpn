@@ -43,7 +43,8 @@ README и docs — на русском.
   MSI, `.ipk` и `SHA256SUMS`, плюс образ `ghcr.io/<владелец>/govpn-server`.
   Ручной запуск на ветке собирает те же файлы артефактами запуска и ничего
   не публикует. Версия `.ipk` передаётся через `PKG_VERSION`.
-- `go.mod` требует Go 1.26 (в README «1.25+» — устарело); CI использует 1.26.
+- `go.mod` требует Go 1.27; CI и Docker-образы (`deploy/docker`, `e2e`) —
+  тоже 1.27, локальный toolchain может быть новее.
 - Ручной запуск: `sudo VPN_CONFIG=configs/server.yaml go run ./cmd/server`
   (Linux, root) и `VPN_CONFIG=configs/client.yaml go run ./cmd/client`;
   портативный Windows-клиент — от Администратора (Wintun), служба
@@ -98,6 +99,17 @@ README и docs — на русском.
   `tls.fingerprint` (uTLS: chrome/firefox/safari/random) — только TCP:
   с `transport: quic` это ошибка конфига; в `auto` QUIC пробуется первым,
   а отпечаток применяется к TCP-fallback.
+- Обмен ключами: `CurvePreferences` задан явно в `baseConfig` (`hybrid` по
+  умолчанию — X25519MLKEM768, RFC 10024; `classical` — только классика).
+  Порядок списка `crypto/tls` игнорирует, важен только состав: не добавляйте
+  туда P-384/P-521, иначе в `classical` первым окажется P-384. Режим нужно
+  прокидывать в пересборки конфига (сервер — на каждый handshake, клиент —
+  на каждый dial); путь с отпечатком берёт его из `CurvePreferences`. В
+  пресетах uTLS `firefox`/`safari` ML-KEM нет. Не возвращайте `random` к
+  весам uTLS 1.8.2: с ними примерно 3 рукопожатия из 4 срываются (ClientHello
+  без TLS 1.3, ML-KEM без key share). uTLS подменяет `MinVersion` минимумом
+  пресета, поэтому на пути с отпечатком `tls.min_version` проверяется после
+  handshake.
 - Публичный сертификат: клиент проверяет сервер по `tls.server_ca`
   (`""` — pinned по `ca_file`, `"system"` — системные корни, путь — PEM),
   mTLS при этом не меняется. Для ACME-сертификата на сервере
@@ -152,6 +164,10 @@ README и docs — на русском.
 - `internal/integration/` — реальный mTLS + `mockTUN` в памяти, без root и Docker:
   обмен пакетами TCP/QUIC (`dual`↔`auto`), fallback на TCP, отказ чужому CA,
   ротация (`rotation_test.go`) и самопродление по сроку (`renew_test.go`).
+- Обмен ключами: `internal/transport/keyexchange_test.go` — согласование
+  X25519MLKEM768/X25519 на TCP, QUIC и с отпечатками, стабильность `random`
+  (200 рукопожатий на режим) и отказ от TLS ниже `min_version`; наборы групп
+  и разбор `tls.key_exchange` — `internal/tls/keyexchange_test.go`.
 - Жизненный цикл клиента: `internal/client/lazy_tun_test.go` (старт в паузе,
   ленивый TUN, пауза во время создания адаптера) и `lazy_test.go` (конфиг
   при первом connect); служба — `internal/winsvc` (StartPending→Running,

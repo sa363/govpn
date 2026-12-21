@@ -41,6 +41,12 @@ client:
 tls:
   min_version: "1.3"
   max_version: "1.3"
+  # Обмен ключами: "hybrid" (по умолчанию) — X25519MLKEM768 (RFC 10024);
+  # "classical" — только классические группы, если на пути оборудование не
+  # переваривает ClientHello с долей ML-KEM (+1,2 КБ). С отпечатком chrome в
+  # classical доля ML-KEM из ClientHello убирается; firefox и safari в обоих
+  # режимах работают на классике.
+  # key_exchange: "hybrid"
   # ALPN по умолчанию ["h2"] (как у обычного HTTPS-клиента);
   # явный пустой список отключает ALPN.
   # alpn: ["h2"]
