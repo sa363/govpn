@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"vpn/internal/config"
+	vtls "vpn/internal/tls"
 	"vpn/internal/tunnel"
 )
 
@@ -291,6 +292,53 @@ func TestOptionsFingerprint(t *testing.T) {
 	cfg.TLS = &config.TLSConfig{Fingerprint: "netscape"}
 	if _, err := OptionsFromConfig(cfg); err == nil {
 		t.Fatal("expected error for unknown fingerprint")
+	}
+}
+
+// TestOptionsKeyExchange: tls.key_exchange нормализуется и проверяется, а
+// заданный режим попадает в TLS-конфиг, который клиент собирает на каждый
+// dial.
+func TestOptionsKeyExchange(t *testing.T) {
+	cfg := minimalClientConfig()
+	cfg.TLS = &config.TLSConfig{KeyExchange: " Classical "}
+	opts, err := OptionsFromConfig(cfg)
+	if err != nil {
+		t.Fatalf("OptionsFromConfig: %v", err)
+	}
+	if opts.KeyExchange != "classical" {
+		t.Fatalf("key_exchange = %q, want classical", opts.KeyExchange)
+	}
+
+	cfg = minimalClientConfig()
+	cfg.TLS = &config.TLSConfig{KeyExchange: "quantum"}
+	if _, err := OptionsFromConfig(cfg); err == nil {
+		t.Fatal("expected error for unknown key_exchange")
+	}
+	opts.KeyExchange = "quantum"
+	if _, err := New(&tls.Config{}, opts, nil); err == nil {
+		t.Fatal("expected error for unknown key_exchange in New")
+	}
+
+	// Хранилище нужно только для сборки конфига: сертификаты читаются при
+	// handshake, до которого тест не доходит.
+	c := &Client{opts: Options{CertStore: &vtls.CertStore{}, KeyExchange: "classical"}}
+	dialCfg, err := c.dialTLSConfig("127.0.0.1")
+	if err != nil {
+		t.Fatalf("dialTLSConfig: %v", err)
+	}
+	wantClassical := []tls.CurveID{tls.X25519, tls.CurveP256}
+	if !reflect.DeepEqual(dialCfg.CurvePreferences, wantClassical) {
+		t.Fatalf("classical CurvePreferences = %v, want %v", dialCfg.CurvePreferences, wantClassical)
+	}
+
+	c.opts.KeyExchange = ""
+	dialCfg, err = c.dialTLSConfig("127.0.0.1")
+	if err != nil {
+		t.Fatalf("dialTLSConfig: %v", err)
+	}
+	wantHybrid := []tls.CurveID{tls.X25519MLKEM768, tls.X25519, tls.CurveP256}
+	if !reflect.DeepEqual(dialCfg.CurvePreferences, wantHybrid) {
+		t.Fatalf("default CurvePreferences = %v, want hybrid %v", dialCfg.CurvePreferences, wantHybrid)
 	}
 }
 

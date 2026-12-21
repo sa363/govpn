@@ -10,7 +10,32 @@ import (
 	"time"
 
 	"github.com/quic-go/quic-go"
+	utls "github.com/refraction-networking/utls"
 )
+
+// NegotiatedGroup возвращает механизм обмена ключами, согласованный в TLS
+// (X25519MLKEM768, X25519, ...), — для лога подключения. ok=false, если
+// соединение не TLS или handshake ещё не завершён. Понимает TLS-over-TCP,
+// QUIC-поток и uTLS-соединение с отпечатком браузера.
+func NegotiatedGroup(conn net.Conn) (tls.CurveID, bool) {
+	switch c := conn.(type) {
+	case *tls.Conn:
+		state := c.ConnectionState()
+		return state.CurveID, state.CurveID != 0
+	case *StreamConn:
+		state := c.conn.ConnectionState().TLS
+		return state.CurveID, state.CurveID != 0
+	case *utls.UConn:
+		// В ConnectionState у uTLS нет CurveID (только testingOnlyCurveID),
+		// поэтому группу берём из ServerHello — доли, выбранной сервером.
+		if !c.ConnectionState().HandshakeComplete || c.HandshakeState.ServerHello == nil {
+			return 0, false
+		}
+		group := c.HandshakeState.ServerHello.ServerShare.Group
+		return tls.CurveID(group), group != 0
+	}
+	return 0, false
+}
 
 // Accepted — принятое соединение с TLS-состоянием (если доступно сразу).
 type Accepted struct {

@@ -135,11 +135,11 @@ func TestGenerateServerCertSAN(t *testing.T) {
 
 // TestBaseConfigALPN: ALPN попадает в NextProtos; nil — без ALPN.
 func TestBaseConfigALPN(t *testing.T) {
-	cfg := baseConfig(VersionRange{}, []string{"h2"})
+	cfg := baseConfig(VersionRange{}, []string{"h2"}, KeyExchangeHybrid)
 	if !reflect.DeepEqual(cfg.NextProtos, []string{"h2"}) {
 		t.Fatalf("NextProtos = %v, want [h2]", cfg.NextProtos)
 	}
-	if cfg := baseConfig(VersionRange{}, nil); len(cfg.NextProtos) != 0 {
+	if cfg := baseConfig(VersionRange{}, nil, KeyExchangeHybrid); len(cfg.NextProtos) != 0 {
 		t.Fatalf("NextProtos = %v, want empty", cfg.NextProtos)
 	}
 }
@@ -174,7 +174,7 @@ func TestServerConfigALPN(t *testing.T) {
 	writePEM(t, srvCert, "CERTIFICATE", srv.Certificate[0])
 	writeECKeyPEM(t, srvKey, srv.PrivateKey.(*ecdsa.PrivateKey))
 
-	cfg, _, err := NewServerConfigALPN(srvCert, srvKey, caFile, "", []string{"h2"})
+	cfg, _, err := NewServerConfigALPN(srvCert, srvKey, caFile, "", []string{"h2"}, KeyExchangeHybrid)
 	if err != nil {
 		t.Fatalf("NewServerConfigALPN: %v", err)
 	}
@@ -295,7 +295,7 @@ func TestServerCAHandshake(t *testing.T) {
 		t.Fatalf("write client key: %v", err)
 	}
 
-	srvCfg, _, err := NewServerConfigALPN(srvCert, srvKey, caFile, "", []string{"h2"})
+	srvCfg, _, err := NewServerConfigALPN(srvCert, srvKey, caFile, "", []string{"h2"}, KeyExchangeHybrid)
 	if err != nil {
 		t.Fatalf("server TLS config: %v", err)
 	}

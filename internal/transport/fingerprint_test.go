@@ -39,8 +39,9 @@ func TestClientHelloID(t *testing.T) {
 }
 
 // TestDialTCPFingerprintMTLS проверяет сквозной handshake с ClientHello
-// Chrome: mTLS (клиентский сертификат из GetClientCertificate), ALPN h2 и
-// обмен данными через полученное соединение.
+// Chrome: mTLS (клиентский сертификат из GetClientCertificate), ALPN h2,
+// гибридный обмен ключами (долю X25519MLKEM768 из пресета) и обмен данными
+// через полученное соединение.
 func TestDialTCPFingerprintMTLS(t *testing.T) {
 	dir := t.TempDir()
 
@@ -77,7 +78,7 @@ func TestDialTCPFingerprintMTLS(t *testing.T) {
 	}
 	writePEMFileTest(t, cliKey, "PRIVATE KEY", cliKeyDER)
 
-	srvCfg, _, err := vtls.NewServerConfigALPN(srvCert, srvKey, caFile, "", []string{"h2"})
+	srvCfg, _, err := vtls.NewServerConfigALPN(srvCert, srvKey, caFile, "", []string{"h2"}, vtls.KeyExchangeHybrid)
 	if err != nil {
 		t.Fatalf("server TLS config: %v", err)
 	}
@@ -88,6 +89,7 @@ func TestDialTCPFingerprintMTLS(t *testing.T) {
 	defer ln.Close()
 
 	alpn := make(chan string, 1)
+	kex := make(chan tls.CurveID, 1)
 	done := make(chan error, 1)
 	go func() {
 		conn, err := ln.Accept()
@@ -105,7 +107,9 @@ func TestDialTCPFingerprintMTLS(t *testing.T) {
 			done <- err
 			return
 		}
-		alpn <- tc.ConnectionState().NegotiatedProtocol
+		state := tc.ConnectionState()
+		alpn <- state.NegotiatedProtocol
+		kex <- state.CurveID
 
 		buf := make([]byte, 5)
 		if _, err := io.ReadFull(tc, buf); err != nil {
@@ -142,6 +146,9 @@ func TestDialTCPFingerprintMTLS(t *testing.T) {
 	}
 	if proto := <-alpn; proto != "h2" {
 		t.Fatalf("negotiated ALPN = %q, want h2", proto)
+	}
+	if got := <-kex; got != tls.X25519MLKEM768 {
+		t.Fatalf("negotiated key exchange = %v, want X25519MLKEM768", got)
 	}
 	if err := <-done; err != nil {
 		t.Fatalf("server side: %v", err)

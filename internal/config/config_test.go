@@ -370,6 +370,18 @@ func TestServerCA(t *testing.T) {
 	}
 }
 
+// TestTLSKeyExchange: по умолчанию ключ не задан ("" — гибрид), значение
+// читается как есть (разбор — на стороне сервера и клиента).
+func TestTLSKeyExchange(t *testing.T) {
+	if got := clientConfigWithTLS(t, "").TLSKeyExchange(); got != "" {
+		t.Fatalf("default key_exchange = %q, want empty (hybrid)", got)
+	}
+	cfg := clientConfigWithTLS(t, "tls:\n  key_exchange: \"classical\"\n")
+	if got := cfg.TLSKeyExchange(); got != "classical" {
+		t.Fatalf("key_exchange = %q, want classical", got)
+	}
+}
+
 // TestServerAddresses: адреса для перебора — server_addr первым, затем
 // server_addrs; пустые строки и дубликаты отбрасываются.
 func TestServerAddresses(t *testing.T) {

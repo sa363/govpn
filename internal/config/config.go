@@ -123,6 +123,11 @@ type TLSConfig struct {
 	// именами. Задаётся, когда сертификат выписан на другое имя (например,
 	// подключаемся по IP).
 	ServerName string `yaml:"server_name,omitempty"`
+	// KeyExchange — механизмы обмена ключами: "hybrid" (по умолчанию) —
+	// X25519MLKEM768, гибрид ECDHE с ML-KEM по RFC 10024; "classical" —
+	// только классические группы, если на пути middlebox не переваривает
+	// ClientHello с долей ML-KEM. Действует и для сервера, и для клиента.
+	KeyExchange string `yaml:"key_exchange,omitempty"`
 }
 
 // DefaultALPN — протоколы ALPN по умолчанию. Снаружи handshake выглядит
@@ -301,6 +306,16 @@ func (c *Config) ServerCA() string {
 		return ""
 	}
 	return c.TLS.ServerCA
+}
+
+// TLSKeyExchange возвращает значение tls.key_exchange ("" — не задано:
+// гибридный обмен). Сервер и клиент разбирают его через
+// vtls.ParseKeyExchange.
+func (c *Config) TLSKeyExchange() string {
+	if c == nil || c.TLS == nil {
+		return ""
+	}
+	return c.TLS.KeyExchange
 }
 
 // defaultCAKeyPath выводит путь к ключу CA из пути к сертификату CA:

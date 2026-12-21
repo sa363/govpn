@@ -69,7 +69,13 @@ func runServer(ctx context.Context, cfg *config.Config, log *slog.Logger) error 
 		}
 	}
 
-	tlsConfig, certStore, err := tls.NewServerConfigALPN(cfg.Server.CertFile, cfg.Server.KeyFile, cfg.Server.CAFile, crlPath, cfg.ALPNProtos(), vr)
+	// Обмен ключами из секции tls (по умолчанию — гибридный постквантовый).
+	kex, err := tls.ParseKeyExchange(cfg.TLSKeyExchange(), vr)
+	if err != nil {
+		return err
+	}
+
+	tlsConfig, certStore, err := tls.NewServerConfigALPN(cfg.Server.CertFile, cfg.Server.KeyFile, cfg.Server.CAFile, crlPath, cfg.ALPNProtos(), kex, vr)
 	if err != nil {
 		return fmt.Errorf("tls config: %w", err)
 	}
@@ -174,7 +180,8 @@ func runServer(ctx context.Context, cfg *config.Config, log *slog.Logger) error 
 		"subnet", subnet.String(),
 		"gateway", gateway.String(),
 		"subnet6", ipNetString(subnet6),
-		"gateway6", ipAddrString(gateway6))
+		"gateway6", ipAddrString(gateway6),
+		"key_exchange", kex)
 
 	// Ротация сертификатов по SIGUSR1 (полезно после обновления
 	// ca.crt/server.crt на диске, когда cert_watch_interval выключен).

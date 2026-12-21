@@ -87,6 +87,10 @@ type Options struct {
 	// ServerCA — способ проверки серверного сертификата: "" — pinned по
 	// ca_file, "system" — системные корни, иначе путь к PEM.
 	ServerCA string
+	// KeyExchange — механизмы обмена ключами (tls.key_exchange): "hybrid"
+	// (по умолчанию, пусто — то же) или "classical". Клиент пересобирает
+	// TLS-конфиг на каждый dial, поэтому значение хранится здесь.
+	KeyExchange string
 	// ServerName — имя для проверки серверного сертификата (tls.server_name).
 	// Пусто — hostname того адреса, с которым устанавливается соединение:
 	// резервные адреса могут быть под разными именами. Задаётся, когда
@@ -273,6 +277,9 @@ func New(tlsConfig *tls.Config, opts Options, log *slog.Logger) (*Client, error)
 			return nil, err
 		}
 	}
+	if _, err := vtls.ParseKeyExchange(opts.KeyExchange, vtls.VersionRange{}); err != nil {
+		return nil, err
+	}
 	if opts.IPFamily != "" && !validIPFamily(opts.IPFamily) {
 		return nil, fmt.Errorf("client: unknown ip_family %q (want auto, ipv4 or ipv6)", opts.IPFamily)
 	}
@@ -404,6 +411,10 @@ func OptionsFromConfig(cfg *config.Config) (Options, error) {
 	// Маскировка TLS: ALPN (по умолчанию h2) и отпечаток ClientHello.
 	opts.ALPN = cfg.ALPNProtos()
 	opts.ServerCA = strings.TrimSpace(cfg.ServerCA())
+	opts.KeyExchange = strings.ToLower(strings.TrimSpace(cfg.TLSKeyExchange()))
+	if _, err := vtls.ParseKeyExchange(opts.KeyExchange, vtls.VersionRange{}); err != nil {
+		return opts, err
+	}
 	opts.Fingerprint = strings.ToLower(strings.TrimSpace(cfg.ClientFingerprint()))
 	if opts.Fingerprint != "" {
 		if opts.Transport == "quic" {
@@ -415,6 +426,16 @@ func OptionsFromConfig(cfg *config.Config) (Options, error) {
 	}
 
 	return opts, nil
+}
+
+// keyExchangeName возвращает название согласованного механизма обмена
+// ключами ("X25519MLKEM768", "X25519", ...) для лога подключения;
+// "unknown" — если соединение не TLS или состояние недоступно.
+func keyExchangeName(conn net.Conn) string {
+	if group, ok := transport.NegotiatedGroup(conn); ok {
+		return group.String()
+	}
+	return "unknown"
 }
 
 // validTransport проверяет допустимый режим транспорта клиента.
@@ -764,7 +785,8 @@ func (c *Client) runOnce(ctx context.Context) error {
 	server := c.serverAddr
 	c.mu.Unlock()
 
-	c.log.Info("connected", "server", server, "transport", transportName)
+	c.log.Info("connected", "server", server, "transport", transportName,
+		"kex", keyExchangeName(rawConn))
 
 	stopKeepAlive, err := pc.StartKeepAliveLoop()
 	if err == nil {
@@ -840,8 +862,7 @@ func (c *Client) dialAddr(ctx context.Context, addr string, timeout time.Duratio
 	// использует свежие сертификаты и CA.
 	tlsConfig := c.tlsConfig
 	if c.opts.CertStore != nil {
-		cfg, err := vtls.ClientTLSConfigWithOptions(c.opts.CertStore, name,
-			c.opts.ALPN, vtls.ClientVerifyOptions{ServerCA: c.opts.ServerCA})
+		cfg, err := c.dialTLSConfig(name)
 		if err != nil {
 			return nil, "", fmt.Errorf("%s: %w", addr, err)
 		}
@@ -910,6 +931,19 @@ func (c *Client) dialAddr(ctx context.Context, addr string, timeout time.Duratio
 		}
 		return conn, "tcp", nil
 	}
+}
+
+// dialTLSConfig собирает TLS-конфиг для одного подключения к серверу с
+// именем name (проверка сертификата по SAN): свежие сертификаты из
+// хранилища, способ проверки сервера и обмен ключами — из Options.
+func (c *Client) dialTLSConfig(name string) (*tls.Config, error) {
+	// Режим обмена ключами проверен в New; здесь только разбираем его.
+	kex, err := vtls.ParseKeyExchange(c.opts.KeyExchange, vtls.VersionRange{})
+	if err != nil {
+		return nil, err
+	}
+	return vtls.ClientTLSConfigWithOptions(c.opts.CertStore, name,
+		c.opts.ALPN, vtls.ClientVerifyOptions{ServerCA: c.opts.ServerCA, KeyExchange: kex})
 }
 
 // effectiveLocalIP возвращает адрес клиента внутри VPN-подсети: адрес,

@@ -80,10 +80,63 @@ func orDefault(s, def string) string {
 	return s
 }
 
+// KeyExchange — набор механизмов обмена ключами (tls.key_exchange).
+type KeyExchange string
+
+const (
+	// KeyExchangeHybrid — гибридный постквантовый обмен X25519MLKEM768
+	// (RFC 10024: ECDHE и ML-KEM в одной группе, так что общий секрет нужно
+	// сломать дважды) плюс классические группы для собеседников без ML-KEM.
+	// Значение по умолчанию.
+	KeyExchangeHybrid KeyExchange = "hybrid"
+	// KeyExchangeClassical — только классические группы, без ML-KEM. Для
+	// путей, где промежуточное оборудование не переваривает ClientHello с
+	// долей ML-KEM (она тяжелит ClientHello на 1,2 КБ).
+	KeyExchangeClassical KeyExchange = "classical"
+)
+
+// ParseKeyExchange разбирает значение tls.key_exchange: "" — hybrid,
+// "hybrid", "classical" (без учёта регистра и пробелов по краям).
+// Неизвестное значение — ошибка конфигурации: лучше явная ошибка, чем
+// молчаливое ослабление. Явный hybrid при диапазоне версий с max ниже
+// TLS 1.3 — тоже ошибка: гибридные группы существуют только в TLS 1.3.
+func ParseKeyExchange(s string, vr VersionRange) (KeyExchange, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "":
+		return KeyExchangeHybrid, nil
+	case string(KeyExchangeHybrid):
+		if maxV := vr.Max; maxV != 0 && maxV < tls.VersionTLS13 {
+			return "", fmt.Errorf("tls key_exchange %q requires TLS 1.3 (tls max_version is lower)", s)
+		}
+		return KeyExchangeHybrid, nil
+	case string(KeyExchangeClassical):
+		return KeyExchangeClassical, nil
+	default:
+		return "", fmt.Errorf("unsupported tls key_exchange %q (supported: hybrid, classical)", s)
+	}
+}
+
+// curvePreferences возвращает явный набор групп обмена ключами для режима
+// kex (пусто — hybrid). Набор задают явно, а не оставляют стандартному Go,
+// чтобы он не зависел от версии toolchain и переменных GODEBUG окружения.
+//
+// Важно только множество: порядок crypto/tls игнорирует и расставляет группы
+// по своему внутреннему предпочтению. Поэтому в списке нет P-384 и P-521 —
+// иначе в classical первым оказался бы P-384, а не X25519. Из гибридных групп
+// берём только X25519MLKEM768: в RFC 10024 у неё пометка Recommended,
+// у SecP256r1MLKEM768 и SecP384r1MLKEM1024 — нет.
+func curvePreferences(kex KeyExchange) []tls.CurveID {
+	if kex == KeyExchangeClassical {
+		return []tls.CurveID{tls.X25519, tls.CurveP256}
+	}
+	return []tls.CurveID{tls.X25519MLKEM768, tls.X25519, tls.CurveP256}
+}
+
 // baseConfig возвращает общую часть TLS-конфигурации.
 // По умолчанию — строго TLS 1.3; версии из vr применяются, если заданы.
 // alpn — список протоколов для NegotiatedProtocol (nil/пусто — без ALPN).
-func baseConfig(vr VersionRange, alpn []string) *tls.Config {
+// kex — набор механизмов обмена ключами (пусто — hybrid).
+func baseConfig(vr VersionRange, alpn []string, kex KeyExchange) *tls.Config {
 	minV := vr.Min
 	if minV == 0 {
 		minV = tls.VersionTLS13
@@ -94,8 +147,9 @@ func baseConfig(vr VersionRange, alpn []string) *tls.Config {
 	}
 
 	cfg := &tls.Config{
-		MinVersion: minV,
-		MaxVersion: maxV,
+		MinVersion:       minV,
+		MaxVersion:       maxV,
+		CurvePreferences: curvePreferences(kex),
 		CipherSuites: []uint16{
 			tls.TLS_AES_256_GCM_SHA384,
 			tls.TLS_CHACHA20_POLY1305_SHA256,
@@ -140,13 +194,16 @@ func NewClientTLSConfig(certFile, keyFile, caFile, serverName string) (*tls.Conf
 // Опционально задаётся диапазон версий TLS (по умолчанию — TLS 1.3).
 // ALPN не настраивается; используйте NewServerConfigALPN.
 func NewServerConfig(certFile, keyFile, caFile, crlFile string, vr ...VersionRange) (*tls.Config, *CertStore, error) {
-	return NewServerConfigALPN(certFile, keyFile, caFile, crlFile, nil, vr...)
+	return NewServerConfigALPN(certFile, keyFile, caFile, crlFile, nil, KeyExchangeHybrid, vr...)
 }
 
 // NewServerConfigALPN — то же, что NewServerConfig, но с ALPN: список
 // alpn попадает и в базовый конфиг, и в конфиг, пересобираемый на каждый
 // handshake (GetConfigForClient). Пустой список — без ALPN.
-func NewServerConfigALPN(certFile, keyFile, caFile, crlFile string, alpn []string, vr ...VersionRange) (*tls.Config, *CertStore, error) {
+// kex — набор механизмов обмена ключами (KeyExchangeHybrid или
+// KeyExchangeClassical); он задаётся в обоих конфигах, иначе пересборка
+// на handshake молча вернула бы набор Go по умолчанию.
+func NewServerConfigALPN(certFile, keyFile, caFile, crlFile string, alpn []string, kex KeyExchange, vr ...VersionRange) (*tls.Config, *CertStore, error) {
 	store, err := NewCertStore(certFile, keyFile, caFile, crlFile)
 	if err != nil {
 		return nil, nil, err
@@ -157,13 +214,13 @@ func NewServerConfigALPN(certFile, keyFile, caFile, crlFile string, alpn []strin
 		rangeV = vr[0]
 	}
 
-	config := baseConfig(rangeV, alpn)
+	config := baseConfig(rangeV, alpn, kex)
 	// GetConfigForClient пересобирает конфиг на каждый handshake:
 	// ClientCAs (пул доверенных корней для клиентских сертификатов)
 	// формируется из актуального состояния хранилища, поэтому после
 	// ротации CA сервер принимает сертификаты нового CA без перезапуска.
 	config.GetConfigForClient = func(*tls.ClientHelloInfo) (*tls.Config, error) {
-		cfg := baseConfig(rangeV, alpn)
+		cfg := baseConfig(rangeV, alpn, kex)
 		cfg.GetCertificate = store.GetCertificate
 		cfg.ClientAuth = tls.RequireAndVerifyClientCert
 		cfg.ClientCAs = store.ClientCAs()
@@ -217,12 +274,16 @@ func ClientTLSConfig(store *CertStore, serverName string, vr ...VersionRange) *t
 	return ClientTLSConfigALPN(store, serverName, nil, vr...)
 }
 
-// ClientVerifyOptions — как клиент проверяет серверный сертификат.
+// ClientVerifyOptions — параметры клиентского TLS: как клиент проверяет
+// серверный сертификат и какие механизмы обмена ключами использует.
 type ClientVerifyOptions struct {
 	// ServerCA: "" — pinned (CA из ca_file, приватный CA проекта);
 	// "system" — системные корневые сертификаты; иначе путь к PEM-файлу
 	// с корнями (например, ISRG Root X1 для Let's Encrypt).
 	ServerCA string
+	// KeyExchange: KeyExchangeHybrid (пусто — то же) или
+	// KeyExchangeClassical. Значение из конфига проходит ParseKeyExchange.
+	KeyExchange KeyExchange
 }
 
 // ClientTLSConfigWithOptions собирает клиентский TLS-конфиг с выбранным
@@ -235,7 +296,7 @@ func ClientTLSConfigWithOptions(store *CertStore, serverName string, alpn []stri
 		rangeV = vr[0]
 	}
 
-	config := baseConfig(rangeV, alpn)
+	config := baseConfig(rangeV, alpn, verify.KeyExchange)
 	config.GetClientCertificate = store.GetClientCertificate
 	// Отключаем session resumption: проверка сертификата выполняется на
 	// полном handshake (см. комментарий в ClientTLSConfigALPN).
@@ -317,7 +378,7 @@ func ClientTLSConfigALPN(store *CertStore, serverName string, alpn []string, vr 
 		rangeV = vr[0]
 	}
 
-	config := baseConfig(rangeV, alpn)
+	config := baseConfig(rangeV, alpn, KeyExchangeHybrid)
 	config.GetClientCertificate = store.GetClientCertificate
 	// Отключаем session resumption: VerifyPeerCertificate выполняется только
 	// при полном handshake, а возобновлённая сессия обходила бы нашу

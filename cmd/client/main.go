@@ -193,8 +193,14 @@ func newClientFromConfig(cfg *config.Config, log *slog.Logger, startPaused bool)
 		}
 	}
 
+	// Обмен ключами из секции tls (по умолчанию — гибридный постквантовый).
+	kex, err := tls.ParseKeyExchange(cfg.TLSKeyExchange(), vr)
+	if err != nil {
+		return nil, err
+	}
+
 	tlsConfig, certStore, err := tls.NewClientConfigWithOptions(cfg.Client.CertFile, cfg.Client.KeyFile, cfg.Client.CAFile,
-		serverName, cfg.ALPNProtos(), tls.ClientVerifyOptions{ServerCA: cfg.ServerCA()}, vr)
+		serverName, cfg.ALPNProtos(), tls.ClientVerifyOptions{ServerCA: cfg.ServerCA(), KeyExchange: kex}, vr)
 	if err != nil {
 		return nil, fmt.Errorf("tls config: %w", err)
 	}
@@ -219,6 +225,7 @@ func newClientFromConfig(cfg *config.Config, log *slog.Logger, startPaused bool)
 		"remote", opts.RemoteAddr,
 		"alpn", opts.ALPN,
 		"fingerprint", opts.Fingerprint,
+		"key_exchange", kex,
 		"ip_family", opts.IPFamily,
 		"start_paused", startPaused,
 	)

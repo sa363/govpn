@@ -176,7 +176,8 @@ func (s *Server) handleConn(accepted transport.Accepted) {
 		"id", user.ID,
 		"ip", user.IP.String(),
 		"ip6", ipString(user.IP6),
-		"remote", conn.RemoteAddr().String())
+		"remote", conn.RemoteAddr().String(),
+		"kex", state.CurveID.String())
 
 	// Если клиент пришёл с сертификатом, срок которого подходит к концу,
 	// сразу выдаём ему новый лист: иначе после следующего переподключения

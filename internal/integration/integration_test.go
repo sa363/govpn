@@ -204,7 +204,7 @@ func startTestServerOpts(t *testing.T, caFile, srvCert, srvKey string, maxClient
 		t.Fatalf("init auth: %v", err)
 	}
 
-	tlsConfig, _, err := vtls.NewServerConfigALPN(srvCert, srvKey, caFile, "", alpn)
+	tlsConfig, _, err := vtls.NewServerConfigALPN(srvCert, srvKey, caFile, "", alpn, vtls.KeyExchangeHybrid)
 	if err != nil {
 		t.Fatalf("server TLS config: %v", err)
 	}
