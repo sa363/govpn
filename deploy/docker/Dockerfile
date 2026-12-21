@@ -11,7 +11,7 @@
 # архитектура приходит от buildx (TARGETARCH): образ для linux/arm64 собирается
 # кросс-компиляцией, а не под QEMU. Без --platform TARGETARCH совпадает с
 # платформой демона — обычная сборка (make docker-build) не меняется.
-FROM --platform=$BUILDPLATFORM golang:1.26-alpine AS build
+FROM --platform=$BUILDPLATFORM golang:1.27-alpine AS build
 
 WORKDIR /src
 

@@ -1,7 +1,7 @@
 # E2E-образ для SSL VPN: собирает бинарники сервера и клиента,
 # runtime содержит только исполняемые файлы и iproute2 для диагностики.
 # Запуск требует: --device /dev/net/tun --cap-add NET_ADMIN
-FROM golang:1.25-alpine AS build
+FROM golang:1.27-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
